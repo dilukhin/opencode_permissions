@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import policy from "../../policy/trusted-project-v2/profile.js"
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), "project-permissions-"))
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "project-permissions-")))
 try {
   fs.writeFileSync(path.join(root, "example.py"), "pass\n")
   const hooks = {}
