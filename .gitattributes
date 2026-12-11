@@ -26,3 +26,4 @@ dist/pilot/** text eol=lf
 /tools/yc_read_projection.py text eol=lf
 /tools/yc_snapshot_read.py text eol=lf
 /dist/yc_owner/** text eol=lf
+/policy/trusted-project-v2/** text eol=lf
