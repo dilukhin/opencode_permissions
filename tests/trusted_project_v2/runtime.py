@@ -21,7 +21,7 @@ def ready(api):
         if profile and profile["state"]["status"] == "active" and api("/api/agent/build")["data"]["id"] == "build":
             return
         time.sleep(0.1)
-    raise RuntimeError(f"Profile not active: {[(p.get('id'), p['state']['status']) for p in plugins]}")
+    raise RuntimeError(f"Profile not active; sources: {[(p.get('id'), p['state']) for p in plugins if p['source']['type'] != 'builtin']}")
 
 
 def check(api, project, scope):
@@ -41,7 +41,7 @@ def check(api, project, scope):
 
 
 def main(binary, version):
-    plugin = ROOT / "policy" / "trusted-project-v2" / "profile.js"
+    plugin = ROOT / "policy" / "trusted-project-v2"
     with tempfile.TemporaryDirectory() as temp, local_model() as provider:
         root = Path(temp).resolve()
         project = root / "project"
