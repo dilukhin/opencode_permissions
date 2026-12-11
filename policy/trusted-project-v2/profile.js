@@ -60,6 +60,9 @@ export default {
       }
       if (e.action !== "edit" && e.action !== "grep") return
       const file = call?.input?.path
+      if (typeof file === "string" && file.split(/[\\/]/).some(p => protectedName.test(p))) {
+        e.effect = "deny"; return
+      }
       const matches = e.action === "edit" ? only === file :
         only === call?.input?.pattern && e.metadata?.path === file
       if (call?.tool !== e.action || !matches || !ordinaryFile(root, file)) { e.effect = "ask"; return }

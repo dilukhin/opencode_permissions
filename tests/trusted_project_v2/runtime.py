@@ -1,5 +1,6 @@
 """Use the downstream project's version-pinned real-task workload and loopback model."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -42,6 +43,10 @@ def check(api, project, scope):
 
 def main(binary, version):
     plugin = ROOT / "policy" / "trusted-project-v2"
+    compatibility = json.loads((plugin.parent / "trusted-project-v2.compatibility.json").read_text())
+    assert version in compatibility["versions"]
+    assert sys.platform.replace("win32", "windows") + "-x64" in compatibility["platforms"]
+    assert {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in plugin.iterdir()} == compatibility["files"]
     with tempfile.TemporaryDirectory() as temp, local_model() as provider:
         root = Path(temp).resolve()
         project = root / "project"
