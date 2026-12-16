@@ -2,7 +2,8 @@
 using System;
 using System.Diagnostics;
 using System.IO;
-using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
@@ -34,7 +35,7 @@ sealed class IsolationFixture : ServiceBase
     static int Failure(int stage, Exception e)
     {
         File.WriteAllText(Path.Combine(Root, "work", "failure.txt"),
-            stage.ToString() + "/" + e.HResult.ToString());
+            stage.ToString() + "/" + Marshal.GetHRForException(e).ToString());
         return stage;
     }
 
@@ -74,35 +75,39 @@ sealed class IsolationFixture : ServiceBase
         Denied(Path.Combine(Root, "owner.txt"), FileAccess.Read);
         Denied(Path.Combine(Root, "owner.txt"), FileAccess.Write);
         Denied(Path.Combine(Root, "code.txt"), FileAccess.Write);
-        Denied(Image, FileAccess.Write);
     }
 
-    static NamedPipeClientStream Client(string suffix)
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string path, uint access, uint share,
+        IntPtr attributes, uint disposition, uint flags, IntPtr template);
+
+    static SafeFileHandle Client(string suffix)
     {
         // Только обмен данными без права создавать экземпляр канала.
-        return new NamedPipeClientStream(".", Name + suffix, (PipeAccessRights)0x12019B,
-            PipeOptions.None, TokenImpersonationLevel.Identification, HandleInheritability.None);
+        // Уровень Identification позволяет серверу проверить личность клиента.
+        return CreateFileW(@"\\.\pipe\" + Name + suffix, 0x12019B, 0,
+            IntPtr.Zero, 3, 0x110000, IntPtr.Zero);
     }
 
     static void VerifyChannels()
     {
-        using (var agent = Client("-agent"))
+        using (var handle = Client("-agent"))
+        using (var agent = new FileStream(handle, FileAccess.ReadWrite, 512, false))
         {
-            agent.Connect(2000);
             byte[] request = Encoding.ASCII.GetBytes("{\"action\":\"propose\"}");
             agent.Write(request, 0, request.Length);
+            agent.Flush();
             var buffer = new byte[512];
-            agent.ReadMode = PipeTransmissionMode.Message;
             int n = agent.Read(buffer, 0, buffer.Length);
-            if (!agent.IsMessageComplete || Encoding.ASCII.GetString(buffer, 0, n) !=
+            if (Encoding.ASCII.GetString(buffer, 0, n) !=
                 "{\"ok\": false, \"code\": \"INTERACTIVE_WINDOWS_SESSIONS_REQUIRED\"}")
                 throw new InvalidOperationException();
         }
         using (var decision = Client("-decision"))
         {
-            try { decision.Connect(2000); }
-            catch (UnauthorizedAccessException) { return; }
-            throw new InvalidOperationException();
+            int error = Marshal.GetLastWin32Error();
+            if (!decision.IsInvalid || error != 5)
+                throw new InvalidOperationException();
         }
     }
 

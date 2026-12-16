@@ -101,8 +101,9 @@ def service_trial():
         root = Path(directory)
         run(acl, root, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F")
         image = root / (name + ".exe")
-        run(compiler, "/nologo", "/target:exe", "/reference:System.ServiceProcess.dll",
-            "/out:" + str(image), Path(__file__).with_name("IsolationFixture.cs"))
+        subprocess.run([compiler, "/nologo", "/target:exe", "/reference:System.ServiceProcess.dll",
+                        "/out:" + str(image), Path(__file__).with_name("IsolationFixture.cs")],
+                       check=True, timeout=30)
         (root / "work").mkdir()
         for file in ("owner.txt", "code.txt"):
             (root / file).write_text("fixture", encoding="ascii")
