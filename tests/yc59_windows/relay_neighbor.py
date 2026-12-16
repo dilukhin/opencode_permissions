@@ -35,6 +35,9 @@ def isolated_daemon(root, account, acl, run):
         path = Path(home) / "ssh_relay/sessions/ci-session.json"
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "APPDATA"}}
+        # argparse вычисляет getpass.getuser() даже при заданном --user.
+        # В Windows без USERNAME нет резервного модуля pwd.
+        env["USERNAME"] = "donpedro"
         env["LOCALAPPDATA"] = home
         with subprocess.Popen([sys.executable, "-I", "-B", "-X", "utf8", str(runner)], cwd=source, env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
