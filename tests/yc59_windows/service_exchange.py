@@ -84,8 +84,10 @@ def exercise(name, image, sid, state, control):
     from isolation_trial import hosted
     hosted()
     import pipe_transport as p
+    from owner_preflight import snapshot
     pid = state(4)
     owner = boundary.current()
+    initial = snapshot()
     agent = boundary.Principal(sid, 0)
     k = pipes.Kernel()
     query_pid = p.api(p.K, "GetNamedPipeClientProcessId", W.BOOL, W.HANDLE, C.POINTER(W.ULONG))
@@ -97,7 +99,7 @@ def exercise(name, image, sid, state, control):
     try:
         path, length = C.create_unicode_buffer(32768), W.DWORD(32768)
         p.checked(image_name(process, 0, path, C.byref(length)))
-        if not image.samefile(path.value) or owner.session_id != console():
+        if not image.samefile(path.value) or owner.session_id != console() or initial.session != owner.session_id:
             raise RuntimeError("Не совпадает исполняемый файл или сеанс консоли")
         token = W.HANDLE()
         p.checked(k.open_process_token(process, 8, C.byref(token)))
@@ -110,7 +112,7 @@ def exercise(name, image, sid, state, control):
 
         def live():
             return (k.wait(process, 0) == 258 and owner.session_id == console()
-                    and state(4, immediate=True) == pid)
+                    and state(4, immediate=True) == pid and snapshot() == initial)
 
         trial = Trial(owner, agent, pid, os.getpid(), live)
         def handle(channel, principal, raw):
@@ -142,6 +144,7 @@ def exercise(name, image, sid, state, control):
                 raise RuntimeError("Не подтверждена однократность", transport.last_refusal)
         trial.book.close()
         return dict(automatic_fixture=True, owner_console=True, same_sid_child_refused=True,
+                    human_confirmation=False, desktop_refusal=initial.refusal(),
                     consumed=trial.consumed, real_execution=False)
     finally:
         k.close(process)
