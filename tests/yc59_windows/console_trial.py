@@ -3,6 +3,7 @@ from contextlib import ExitStack
 import ctypes as C
 from ctypes import wintypes as W
 import os
+import json
 from pathlib import Path
 import socket
 import socketserver
@@ -65,19 +66,26 @@ def check_bridge(env):
 def client():
     require(sys.stdout.isatty() and sys.stdin.isatty(), 10)
     sys.path.insert(0, str(ROOT / "toolchain"))
+    sys.path.insert(0, str(ROOT))
+    from relay_neighbor import verify_denial
+    verify_denial(ROOT)
+    import opencode_v2_fixture_task as fixture
     import proxy_tools
     from opencode_legacy import native_version
     require(native_version(BIN) == "2.4.6", 11)
     launches = []
+    task = ["run", "--model", "fixture/fixture", "Check the sample"]
+    probe = subprocess.list2cmdline([str(BIN), "--version"])
+    command = subprocess.list2cmdline([str(BIN), "--standalone", *task])
 
     def audit(event, args):
         if event != "subprocess.Popen":
             return
         exe, argv, _, env = args
-        require(exe in (None, str(BIN)) and argv == subprocess.list2cmdline([str(BIN), "--version"]), 15)
+        require(exe in (None, str(BIN)) and argv in (probe, command), 15)
         require(env["ALL_PROXY"] == "socks5://127.0.0.1:" + os.environ["AGENT_TOOLCHAIN_SOCKS_PORT"], 16)
         check_bridge(env)
-        launches.append(True)
+        launches.append(argv)
 
     sys.addaudithook(audit)
     os.environ["AGENT_TOOLCHAIN_SOCKS_HOST"] = "127.0.0.1"
@@ -92,7 +100,22 @@ def client():
         thread.start()
         try:
             require(proxy_tools.launch("opencode", ["--version"], guarded=True) == 0, 18)
-            require(len(launches) == 2 and server.checked.is_set(), 19)
+            require(launches == [probe, probe] and server.checked.is_set(), 19)
+            # У модели ровно три фиксированных действия с одним временным файлом.
+            # Запуск оболочки и доступ за пределы проекта не запрашиваются.
+            fixture.CALLS = [fixture.CALLS[i] for i in (0, 3, 4)]
+            require([key for key, _ in fixture.CALLS] == ["read", "edit", "read"], 32)
+            sample = WORK / "sample.txt"
+            sample.write_bytes(b"sample\n")
+            with fixture.local_model() as provider:
+                config = Path(os.environ["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(json.dumps({"provider": provider, "permission": {
+                    "*": "deny", "read": {"sample.txt": "allow"}, "edit": {"sample.txt": "allow"}
+                }}), encoding="utf-8")
+                require(proxy_tools.launch("opencode", task, guarded=True) == 0, 33)
+                require(launches == [probe, probe, probe, command], 34)
+                require(sample.read_text(encoding="utf-8") == "revised\n", 35)
         finally:
             server.shutdown()
             thread.join(2)

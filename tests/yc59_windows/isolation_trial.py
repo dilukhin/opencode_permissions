@@ -53,6 +53,9 @@ def prepare_console(root, account, acl, run):
     for path in source.glob("*.py"):
         shutil.copyfile(path, package / path.name)
     shutil.copyfile(source / "config_data.json", package / "config_data.json")
+    shutil.copyfile(source / "tests/opencode_v2_fixture_task.py", package / "opencode_v2_fixture_task.py")
+    neighbor = root / "relay_neighbor.py"
+    shutil.copyfile(Path(__file__).with_name(neighbor.name), neighbor)
     script = root / "console_trial.py"
     shutil.copyfile(Path(__file__).with_name(script.name), script)
     python = root / "python.txt"
@@ -62,7 +65,7 @@ def prepare_console(root, account, acl, run):
     shutil.copyfile(Path(os.environ["RUNNER_TEMP"]) / "console-bin/opencode.exe", target)
     for directory in (root / ".opencode", package):
         run(acl, directory, "/grant", account + ":(OI)(CI)RX")
-    for path in (script, python):
+    for path in (script, python, neighbor):
         run(acl, path, "/grant", account + ":RX")
 
 
@@ -158,16 +161,18 @@ def service_trial(*, console=False):
                     exchange = exercise(name, image, server.agent_sid, state,
                                         lambda code: run(sc, "control", name, str(code)))
                     if console:
-                        run(sc, "control", name, "129")
-                        marker = root / "work/console.txt"
-                        until = time.monotonic() + 55
-                        while time.monotonic() < until and (not marker.exists() or not marker.stat().st_size):
-                            time.sleep(0.1)
-                        if not marker.is_file():
-                            raise RuntimeError("Нет ответа проверки терминала")
-                        value = marker.read_bytes()[:12]
-                        if value != b"0":
-                            raise RuntimeError("Код проверки терминала", int(value) if value.isdigit() else -1)
+                        from relay_neighbor import isolated_daemon
+                        with isolated_daemon(root, account, acl, run):
+                            run(sc, "control", name, "129")
+                            marker = root / "work/console.txt"
+                            until = time.monotonic() + 55
+                            while time.monotonic() < until and (not marker.exists() or not marker.stat().st_size):
+                                time.sleep(0.1)
+                            if not marker.is_file():
+                                raise RuntimeError("Нет ответа проверки терминала")
+                            value = marker.read_bytes()[:12]
+                            if value != b"0":
+                                raise RuntimeError("Код проверки терминала", int(value) if value.isdigit() else -1)
                 run(sc, "stop", name)
                 state(1)
                 flag.unlink()
@@ -189,7 +194,8 @@ def service_trial(*, console=False):
             finally:
                 run(sc, "delete", name)
             state(0)
-    return {"console_and_proxy_checked": console, "exchange": exchange, "starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
+    return {"console_and_proxy_checked": console, "private_relay_checked": console,
+            "offline_edit_verified": console, "exchange": exchange, "starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
             "client_tokens": server.token_observations,
             "child_verified": True, "decision_channel_denied": True,
             "session_zero_rejected": True, "requests_registered": 0}

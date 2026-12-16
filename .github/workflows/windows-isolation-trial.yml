@@ -6,6 +6,7 @@ on:
       - 'tests/yc59_windows/isolation_trial.py'
       - 'tests/yc59_windows/service_exchange.py'
       - 'tests/yc59_windows/console_trial.py'
+      - 'tests/yc59_windows/relay_neighbor.py'
       - 'tools/windows_owner_pipe.py'
       - 'tests/yc59_windows/pipe_transport.py'
       - 'tests/yc59_windows/windows_account.py'
@@ -39,6 +40,14 @@ jobs:
           repository: dilukhin/agent-toolchain
           ref: a8848a002594e4d83932f3bf2bd47f1ee1603112
           path: downstream
+          persist-credentials: false
+      - name: Получить тестовый daemon без подключения по SSH
+        if: matrix.trial == 'console'
+        uses: actions/checkout@v6
+        with:
+          repository: dilukhin/ssh_relay
+          ref: 27e8e8d03d2d3b1d196223a90494324e912dedb3
+          path: relay
           persist-credentials: false
       - name: Сверить архив OpenCode 2.4.6
         if: matrix.trial == 'console'
