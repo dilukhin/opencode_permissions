@@ -117,7 +117,12 @@ def service_trial():
             server = trial_server(account, name)
             for attempt, options in enumerate(((), ("medium",))):
                 run(sc, "start", name, *options)
-                state(4)
+                try:
+                    state(4)
+                except RuntimeError:
+                    print(json.dumps({"attempt": attempt, "observed": server.token_observations,
+                                      "errors": server.errors}), flush=True)
+                    raise
                 flag = root / "work/ready.txt"
                 if flag.read_bytes() != b"ok":
                     raise RuntimeError("Нет подтверждения записи")

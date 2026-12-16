@@ -35,7 +35,8 @@ sealed class IsolationFixture : ServiceBase
     static int Failure(int stage, Exception e)
     {
         File.WriteAllText(Path.Combine(Root, "work", "failure.txt"),
-            stage.ToString() + "/" + Marshal.GetHRForException(e).ToString());
+            stage.ToString() + "/" + (e is System.ComponentModel.Win32Exception
+                ? ((System.ComponentModel.Win32Exception)e).NativeErrorCode : Marshal.GetHRForException(e)).ToString());
         return stage;
     }
 
@@ -133,22 +134,27 @@ sealed class IsolationFixture : ServiceBase
     static void VerifyChannels()
     {
         using (var handle = Client("-agent"))
-        using (var agent = new FileStream(handle, FileAccess.ReadWrite, 512, false))
         {
-            byte[] request = Encoding.ASCII.GetBytes("{\"action\":\"propose\"}");
-            agent.Write(request, 0, request.Length);
-            agent.Flush();
-            var buffer = new byte[512];
-            int n = agent.Read(buffer, 0, buffer.Length);
-            if (Encoding.ASCII.GetString(buffer, 0, n) !=
-                "{\"ok\": false, \"code\": \"INTERACTIVE_WINDOWS_SESSIONS_REQUIRED\"}")
-                throw new InvalidOperationException();
+            int openError = Marshal.GetLastWin32Error();
+            if (handle.IsInvalid)
+                throw new System.ComponentModel.Win32Exception(openError);
+            using (var agent = new FileStream(handle, FileAccess.ReadWrite, 512, false))
+            {
+                byte[] request = Encoding.ASCII.GetBytes("{\"action\":\"propose\"}");
+                agent.Write(request, 0, request.Length);
+                agent.Flush();
+                var buffer = new byte[512];
+                int n = agent.Read(buffer, 0, buffer.Length);
+                var answer = Encoding.ASCII.GetString(buffer, 0, n);
+                if (answer != "{\"ok\": false, \"code\": \"INTERACTIVE_WINDOWS_SESSIONS_REQUIRED\"}")
+                    throw new ExternalException("Ответ канала", answer.Contains("TRANSPORT_REFUSED") ? -11 : -12);
+            }
         }
         using (var decision = Client("-decision"))
         {
             int error = Marshal.GetLastWin32Error();
             if (!decision.IsInvalid || error != 5)
-                throw new InvalidOperationException();
+                throw new ExternalException("Канал решений", decision.IsInvalid ? error : -13);
         }
     }
 
