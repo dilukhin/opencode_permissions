@@ -28,6 +28,29 @@ class Memory(C.Structure):
                 ("private", C.c_size_t), ("resident", C.c_size_t), ("shared", C.c_uint64)]
 
 
+def resident_pages(entries, page_size):
+    """Флаг Shared занимает бит 8 в PSAPI_WORKING_SET_BLOCK."""
+    if not 0 < entries[0] < len(entries) or page_size <= 0:
+        return None
+    private = sum(not (entries[i] & 0x100) for i in range(1, entries[0] + 1))
+    return private * page_size if private else None
+
+
+def private_resident(p, process, mem):
+    if mem.size == C.sizeof(mem) and mem.resident:
+        return mem.resident, "counters_ex2"
+    # На старых сборках Windows считаем только неразделяемые страницы службы.
+    # Фиксированный буфер не расширяется. Адреса страниц не выводятся.
+    import mmap
+    query = p.api(p.K, "K32QueryWorkingSet", W.BOOL, W.HANDLE, C.c_void_p, W.DWORD)
+    entries = (C.c_size_t * 131073)()
+    if query(process, C.byref(entries), C.sizeof(entries)):
+        value = resident_pages(entries, mmap.PAGESIZE)
+        if value is not None:
+            return value, "working_set"
+    return None, "unverified"
+
+
 @contextmanager
 def observe(image, state, report):
     """Только уже запущенная служба стенда. У задания нет лимитов или завершения при закрытии."""
@@ -83,9 +106,10 @@ def observe(image, state, report):
             p.checked(memory(process, C.byref(mem), mem.size))
         if not mem.private:
             raise RuntimeError("Не подтверждён объём частной памяти службы")
+        resident, source = private_resident(p, process, mem)
         report.update(idle_ms=round(elapsed * 1000), idle_cpu_100ns=idle.cpu() - first.cpu(),
                       service_commit_bytes=mem.private,
-                      service_private_resident_bytes=mem.resident if mem.size == C.sizeof(mem) and mem.resident else None)
+                      service_private_resident_bytes=resident, resident_source=source)
         yield
         # Вызывающая сторона уже остановила испытательную службу штатной командой.
         deadline = time.monotonic() + 60
