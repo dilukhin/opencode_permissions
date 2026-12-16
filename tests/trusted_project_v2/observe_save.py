@@ -88,6 +88,8 @@ def check_scope(binary, project, plain, policy):
 
 def exercise(binary, project, env, config, provider, ready):
     # Временные HOME, XDG и Git уже созданы в runtime.py. Здесь нет установки.
+    from paired_task import paired
+    paired(binary, project, provider, env["OPENCODE_CONFIG_CONTENT"], ready, sample)
     plain = env.copy()
     plain.pop("OPENCODE_CONFIG_CONTENT", None)
     base = {**json.loads(LEGACY.read_bytes()), "provider": provider}
