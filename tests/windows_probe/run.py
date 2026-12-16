@@ -15,8 +15,8 @@ import types
 
 ROOT = Path(__file__).resolve().parent
 PINS = {
-    "RelayMeasure.cs": "4efaea371b6d6a72f76c54473f0ccad0f991009918ab79fd6d395fde15e33db0",
-    "controller.ps1": "b88ab5342e92c50bfeb9bb761a5b51853da90a345c4aeb538073eca6bb45027b",
+    "RelayMeasure.cs": "6ab1a761b1a6e9fb352491a12a485333647a44f4832b5abd4497021eb44cb26b",
+    "controller.ps1": "5b341c25e2de4ebcd96d4c2dc7099c2ddd6dd5eb880e2e610330c0f48a531fd3",
     "owner_preflight.py": "bb454b8c88abc55df1bbdc025d9b828a9771270749d1b41cf5f9324f6ba3060e",
 }
 
@@ -134,7 +134,7 @@ def interpret(mode, code, message):
              "profile_bytes_1", "profile_bytes_10", "profile_bytes_after", "payload_bytes",
              "profile_storage_1", "profile_storage_10", "profile_storage_after", "profile_clear"}
     fixed.update(f"{phase}_ms_{i}" for i in range(1, 11) for phase in ("start", "stop"))
-    optional = {"unload_wait_ms", "profile_unloaded", "profile_matched", "profile_api_success"}
+    optional = {"template_step", "template_error", "unload_wait_ms", "profile_unloaded", "profile_matched", "profile_api_success"}
     errors = {"profile_exception", "stage", "error", "helper_error", "helper_line", "compiler_error", "profile_error"}
     data = {}
     for line in message.splitlines():
@@ -142,7 +142,7 @@ def interpret(mode, code, message):
         k, v = line.split("=")
         require(k not in data and k in fixed | errors | optional)
         data[k] = int(v)
-    if mode == "measure" and code == 16 and data.keys() == {"template_bytes", "helper_step", "clean"}:
+    if mode == "measure" and code == 16 and data.keys() - {"template_step", "template_error"} == {"template_bytes", "helper_step", "clean"}:
         require(data["clean"] == 1 and data["helper_step"] == 5 and not 0 <= data["template_bytes"] <= 100 * 1024**2)
         return {"result": "not_installed", "mode": mode, "measurements": data,
                 "controller_code": code, "deployment_authorized": False}

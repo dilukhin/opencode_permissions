@@ -251,21 +251,29 @@ sealed class RelayMeasure : ServiceBase
 
     static long TemplateBytes()
     {
+        int position = 1;
         try {
             int length = 32768;
             var buffer = new System.Text.StringBuilder(length);
             Native(GetDefaultUserProfileDirectory(buffer, ref length));
+            position = 2;
             string source = buffer.ToString().TrimEnd(Path.DirectorySeparatorChar);
             string users = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory), "Users");
             Check(String.Equals(source, Path.Combine(users, "Default"), StringComparison.OrdinalIgnoreCase));
+            position = 3;
             foreach (string part in new string[] { users, source })
                 Check((File.GetAttributes(part) & (FileAttributes.Directory | FileAttributes.ReparsePoint))
                       == FileAttributes.Directory);
             int remaining = 20000;
             long total = 0, storage = 0;
+            position = 4;
             Size(source, 0, ref remaining, ref total, ref storage);
             return total;
-        } catch { return -1; }
+        } catch (Exception ex) {
+            Emit("template_step", position);
+            Emit("template_error", ex is Win32Exception ? ((Win32Exception)ex).NativeErrorCode : ex.HResult);
+            return -1;
+        }
     }
 
     static void ProfileBytes(string sid, string tag)

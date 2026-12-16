@@ -39,6 +39,7 @@ try {
         $info.CreateNoWindow = $true
         $info.EnvironmentVariables.Clear()
         $info.EnvironmentVariables['SystemRoot'] = $windows
+        $info.EnvironmentVariables['SystemDrive'] = [IO.Path]::GetPathRoot($windows).TrimEnd([char]92)
         $info.EnvironmentVariables['WINDIR'] = $windows
         $info.EnvironmentVariables['PATH'] = $system
         $info.EnvironmentVariables['TEMP'] = $root
