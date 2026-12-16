@@ -25,12 +25,14 @@ def sample(api, project, *, saved_available, answer):
     api(f"{route}/{row['id']}/reply", {"decision": answer})
 
 
-def scope_probe(api, root, agent, resources):
+def scope_probe(api, root, agent, resources, *, allow_saved=False):
     """Только предложение сохранить правило. В ходе замера всегда отказываем."""
     session = api("/api/session", {"agent": agent, "location": {"directory": str(root)}})["data"]["id"]
     route = f"/api/session/{session}/permission"
     row = api(route, {"agent": agent, "action": "edit", "resources": resources,
                       "save": resources})["data"]
+    if allow_saved and row["effect"] == "allow":
+        return "saved_allow"
     if row["effect"] != "ask":
         raise AssertionError(("Нет контрольного вопроса", agent, row["effect"]))
     pending = [item for item in api(route)["data"] if item["id"] == row["id"]]
@@ -51,7 +53,13 @@ def check_scope(binary, project, plain, policy):
     overlay = {"agents": {agent: {"permissions": [
         {"action": "edit", "resource": "*", "effect": "ask"}]}}}
     reports = {}
-    for stage, rules in (("normal", {}), ("limited", {"policies": policy}), ("restart", {})):
+    local = project / "opencode.json"
+    for stage, rules in (("normal", {}), ("limited", {"policies": policy}),
+                         ("project_file", {}), ("restart", {})):
+        if stage == "project_file":
+            # Только новый файл в созданном испытанием проекте.
+            with local.open("x", encoding="utf-8") as handle:
+                json.dump({"policies": policy}, handle)
         launch = {**plain, "OPENCODE_CONFIG_CONTENT": json.dumps({**overlay, **rules})}
         with private_server(binary, project, launch) as api:
             wait_for_agent(api, project, "legacy")
@@ -63,11 +71,17 @@ def check_scope(binary, project, plain, policy):
                 "other_root": scope_probe(api, sibling, "build", names),
                 "other_agent": scope_probe(api, sibling, agent, names),
             }
-            if stage == "limited":
-                # Старое согласие в исходном проекте не должно разрешить даже часть запроса.
-                if scope_probe(api, project, "build", names):
-                    raise AssertionError("Сохранение осталось доступно для нескольких правок")
+            if stage in ("limited", "project_file"):
+                for actor in ("build", agent):
+                    result = scope_probe(api, project, actor, names, allow_saved=True)
+                    reports[stage]["original_" + actor] = result
+                    if stage == "limited" and result is not False:
+                        raise AssertionError("Сохранение осталось доступно для нескольких правок")
+        if stage == "project_file":
+            local.unlink()
     print(json.dumps({"scope_trial": reports, "deployment_authorized": False}), flush=True)
+    if any(reports["limited"].values()):
+        raise AssertionError("Изменилась область действия правила OpenCode 2.4.6")
     if not all(reports["normal"].values()) or reports["normal"] != reports["restart"]:
         raise AssertionError("Не подтверждена исходная область сохранения после перезапуска")
 
