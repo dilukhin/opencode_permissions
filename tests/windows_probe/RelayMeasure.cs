@@ -259,13 +259,18 @@ sealed class RelayMeasure : ServiceBase
     static bool ReleaseProfile(string sid)
     {
         // Вызывается только после подтверждения удаления нашей службы и исходного отсутствия профиля.
-        for (int i = 0; i < 50 && !Unloaded(sid); ++i) Thread.Sleep(200);
+        var waiting = Stopwatch.StartNew();
+        while (!Unloaded(sid) && waiting.ElapsedMilliseconds < 90000) Thread.Sleep(1000);
+        Emit("unload_wait_ms", waiting.ElapsedMilliseconds);
+        Emit("profile_unloaded", Unloaded(sid) ? 1 : 0);
         if (Absent(sid)) return true;
         if (!Unloaded(sid) || !Matches(sid)) return false;
+        Emit("profile_matched", 1);
         if (!DeleteProfile(sid, Profile, null)) {
             Emit("profile_error", Marshal.GetLastWin32Error());
             return false;
         }
+        Emit("profile_api_success", 1);
         for (int i = 0; i < 50; ++i) {
             if (Absent(sid)) return true;
             Thread.Sleep(100);
@@ -359,7 +364,7 @@ sealed class RelayMeasure : ServiceBase
                     Emit("removed", gone ? 1 : 0);
                     if (fresh && stopped && gone) {
                         bool cleared = false;
-                        try { cleared = ReleaseProfile(sid); } catch { }
+                        try { cleared = ReleaseProfile(sid); } catch (Exception e) { Emit("profile_exception", e.HResult); }
                         Emit("profile_clear", cleared ? 1 : 0);
                         ProfileBytes(sid, "after");
                     }

@@ -15,7 +15,7 @@ import types
 
 ROOT = Path(__file__).resolve().parent
 PINS = {
-    "RelayMeasure.cs": "84bc6c9865e022b10d983b0c18a1c2da894e811caf29a53f139ae09d1d55e6e5",
+    "RelayMeasure.cs": "f39a027722818e8696c54133f0bfe7dbd21682f67adc77ec8b1933418e2555c5",
     "controller.ps1": "b586e71e680bbb0d3c85bdfcff894ffbc258380b5462c2cfe68e6e6d1f7bbc07",
     "owner_preflight.py": "bb454b8c88abc55df1bbdc025d9b828a9771270749d1b41cf5f9324f6ba3060e",
 }
@@ -134,17 +134,18 @@ def interpret(mode, code, message):
              "profile_bytes_1", "profile_bytes_10", "profile_bytes_after", "payload_bytes",
              "profile_storage_1", "profile_storage_10", "profile_storage_after", "profile_clear"}
     fixed.update(f"{phase}_ms_{i}" for i in range(1, 11) for phase in ("start", "stop"))
-    errors = {"stage", "error", "helper_error", "helper_line", "compiler_error", "profile_error"}
+    optional = {"unload_wait_ms", "profile_unloaded", "profile_matched", "profile_api_success"}
+    errors = {"profile_exception", "stage", "error", "helper_error", "helper_line", "compiler_error", "profile_error"}
     data = {}
     for line in message.splitlines():
         require(re.fullmatch(r"[a-z0-9_]{1,32}=-?[0-9]{1,18}", line))
         k, v = line.split("=")
-        require(k not in data and k in fixed | errors)
+        require(k not in data and k in fixed | errors | optional)
         data[k] = int(v)
     clean = all(data.get(k) == 1 for k in ("created", "stopped", "removed", "clean"))
     clean = clean and data.get("profile_clear") == 1 and data.get("profile_bytes_after") == 0
     clean = clean and data.get("profile_storage_after") == 0
-    ok = clean and code == 0 and data.keys() == fixed and data["cycles"] == 10 and data["helper_step"] == 5
+    ok = clean and code == 0 and data.keys() - optional == fixed and data["cycles"] == 10 and data["helper_step"] == 5
     ok = ok and all(data.get(f"{phase}_ms_{i}", -1) >= 0 for i in range(1, 11) for phase in ("start", "stop"))
     ok = ok and data.get("idle_ms", 0) >= (600000 if mode == "measure" else 3000)
     ok = ok and data.get("idle_cpu_100ns", -1) >= 0 and data.get("commit_bytes", 0) > 0
