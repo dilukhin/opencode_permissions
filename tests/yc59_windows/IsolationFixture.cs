@@ -23,6 +23,11 @@ sealed class IsolationFixture : ServiceBase
             ServiceBase.Run(new IsolationFixture { ServiceName = Name, AutoLog = false });
             return 0;
         }
+        if (args.Length == 1 && args[0] == "other")
+        {
+            VerifyAccess();
+            return Exchange("propose", false) == "refused" ? 0 : 5;
+        }
         if (args.Length != 1 || args[0] != "child")
             return 2;
         try { VerifyAccess(); }
@@ -101,6 +106,77 @@ sealed class IsolationFixture : ServiceBase
                 throw new InvalidOperationException();
         }
         File.WriteAllText(Path.Combine(Root, "work", "ready.txt"), "ok");
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetNamedPipeServerProcessId(SafeFileHandle pipe, out uint pid);
+
+    static string Exchange(string word, bool dropAck)
+    {
+        uint expected = UInt32.Parse(File.ReadAllText(Path.Combine(Root, "code.txt")));
+        for (int attempt = 0; attempt < 100; ++attempt)
+        {
+            using (var handle = Client("-test-agent"))
+            {
+                if (handle.IsInvalid && Marshal.GetLastWin32Error() == 231)
+                {
+                    System.Threading.Thread.Sleep(10);
+                    continue;
+                }
+                uint pid;
+                if (handle.IsInvalid || !GetNamedPipeServerProcessId(handle, out pid) || pid != expected)
+                    throw new InvalidOperationException();
+                using (var stream = new FileStream(handle, FileAccess.ReadWrite, 512, false))
+                {
+                    byte[] data = Encoding.ASCII.GetBytes(word);
+                    stream.Write(data, 0, data.Length);
+                    stream.Flush();
+                    var buffer = new byte[128];
+                    int n = stream.Read(buffer, 0, buffer.Length);
+                    if (!dropAck)
+                    {
+                        stream.WriteByte(6);
+                        stream.Flush();
+                    }
+                    return Encoding.ASCII.GetString(buffer, 0, n);
+                }
+            }
+        }
+        throw new System.TimeoutException();
+    }
+
+    protected override void OnCustomCommand(int command)
+    {
+        // Только фиксированный опыт, без разбора пользовательской команды.
+        if (command != 128) return;
+        var start = new ProcessStartInfo(Image, "other") {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Root
+        };
+        start.EnvironmentVariables.Clear();
+        start.EnvironmentVariables["SystemRoot"] = Environment.GetEnvironmentVariable("SystemRoot");
+        using (var other = Process.Start(start))
+        {
+            if (!other.WaitForExit(5000))
+            {
+                other.Kill();
+                return;
+            }
+            if (other.ExitCode != 0) return;
+        }
+        if (Exchange("approve", false) != "refused" || Exchange("propose", true) != "pending")
+            return;
+        for (int i = 0; i < 80; ++i)
+        {
+            string status = Exchange("status", false);
+            if (status == "consumed")
+            {
+                if (Exchange("propose", false) == "refused")
+                    File.WriteAllText(Path.Combine(Root, "work", "exchanged.txt"), "ok");
+                return;
+            }
+            if (status != "pending") return;
+            System.Threading.Thread.Sleep(50);
+        }
     }
 
     static void VerifyAccess()

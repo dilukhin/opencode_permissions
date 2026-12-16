@@ -56,7 +56,7 @@ def service_trial():
     def run(*cmd):
         return subprocess.run(cmd, check=True, capture_output=True, timeout=30)
 
-    def state(want):
+    def state(want, *, immediate=False):
         # SERVICE_STATUS_PROCESS.dwCurrentState, без разбора локализованного текста.
         api = C.WinDLL("advapi32", use_last_error=True)
         api.OpenSCManagerW.argtypes = [W.LPCWSTR, W.LPCWSTR, W.DWORD]
@@ -81,7 +81,9 @@ def service_trial():
                 if not api.QueryServiceStatusEx(handle, 0, buf, C.sizeof(buf), C.byref(W.DWORD())):
                     raise C.WinError(C.get_last_error())
                 if buf[1] == want:
-                    return
+                    return buf[7]
+                if immediate:
+                    return None
                 if want == 4 and buf[1] == 1:
                     failure = root / "work/failure.txt"
                     if failure.exists():
@@ -107,6 +109,7 @@ def service_trial():
         (root / "work").mkdir()
         for file in ("owner.txt", "code.txt"):
             (root / file).write_text("fixture", encoding="ascii")
+        (root / "code.txt").write_text(str(os.getpid()), encoding="ascii")
         run(sc, "create", name, "binPath=", '"' + str(image) + '"', "start=", "demand", "obj=", account)
         try:
             run(sc, "privs", name, "SeChangeNotifyPrivilege")
@@ -126,6 +129,10 @@ def service_trial():
                 flag = root / "work/ready.txt"
                 if flag.read_bytes() != b"ok":
                     raise RuntimeError("Нет подтверждения записи")
+                if options:
+                    from service_exchange import exercise
+                    exchange = exercise(name, image, server.agent_sid, state,
+                                        lambda code: run(sc, "control", name, str(code)))
                 run(sc, "stop", name)
                 state(1)
                 flag.unlink()
@@ -147,7 +154,7 @@ def service_trial():
             finally:
                 run(sc, "delete", name)
             state(0)
-    return {"starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
+    return {"exchange": exchange, "starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
             "client_tokens": server.token_observations,
             "child_verified": True, "decision_channel_denied": True,
             "session_zero_rejected": True, "requests_registered": 0}
