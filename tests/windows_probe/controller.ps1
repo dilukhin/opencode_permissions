@@ -50,13 +50,11 @@ try {
             return @{ text = $data; status = $proc.ExitCode }
         } finally { $proc.Dispose() }
     }
-    $params = '/nologo /noconfig /nostdlib+ /target:exe /platform:x64 /optimize+ /out:Trial.exe '
-    foreach ($lib in @('mscorlib','System','System.Core','System.ServiceProcess')) {
-        $params += '/reference:"' + $net + '\' + $lib + '.dll" '
-    }
+    $params = '/nologo /noconfig /target:exe /platform:x64 /optimize+ /out:Trial.exe '
+    $params += '/reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll '
     $build = Invoke-MeasureProgram ([IO.Path]::Combine($net,'csc.exe')) ($params + 'Trial.cs')
     if ($build.status -ne 0) {
-        if ($Mode -ne 'measure') { [Console]::WriteLine($build.text) }
+        if ($build.text -match 'CS([0-9]{4})') { $report += "compiler_error=$($Matches[1])`n" }
         throw 'compiler'
     }
     [IO.File]::Delete($cs)
@@ -69,6 +67,7 @@ try {
         ($code -eq 15 -and $report -match '(?m)^stage=[12]\r?$' -and $report -notmatch 'created=')
     $step = 5
 } catch {
+    $report += "helper_error=$($_.Exception.HResult)`nhelper_line=$($_.InvocationInfo.ScriptLineNumber)`n"
     $code = 23
 } finally {
     $clean = 0

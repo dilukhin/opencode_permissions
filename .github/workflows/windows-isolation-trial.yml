@@ -79,6 +79,9 @@ jobs:
       - name: Проверить удаление после сбоя и десять циклов с коротким простоем
         shell: pwsh
         run: |
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          & $csc /nologo /noconfig /platform:x64 /reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll "/out:$env:RUNNER_TEMP/MeasureBuild.exe" tests/windows_probe/RelayMeasure.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Ошибка компиляции' }
           python -I -B -S tests/windows_probe/run.py --ci fault
           if ($LASTEXITCODE -ne 0) { throw 'Не подтверждена очистка после сбоя' }
           python -I -B -S tests/windows_probe/run.py --ci short

@@ -16,7 +16,7 @@ import types
 ROOT = Path(__file__).resolve().parent
 PINS = {
     "RelayMeasure.cs": "a64626ab259565188e2bbfbbab2f458e3ee2b0790db9110c738092d7444f6559",
-    "controller.ps1": "55a9ea923f0d07cf86fd0e20046f56ad9f42df92cdf2ad10c09ecf5f1a291ace",
+    "controller.ps1": "b586e71e680bbb0d3c85bdfcff894ffbc258380b5462c2cfe68e6e6d1f7bbc07",
     "owner_preflight.py": "bb454b8c88abc55df1bbdc025d9b828a9771270749d1b41cf5f9324f6ba3060e",
 }
 
@@ -41,7 +41,7 @@ def prepare():
     for name in PINS:
         verified(name)
     require(os.name == "nt" and c.sizeof(c.c_void_p) == 8 and sys.flags.isolated)
-    require(re.fullmatch(r"[a-zA-Z]:\\[^'\r\n]*", str(ROOT)))
+    require(re.fullmatch(r"[A-Za-z]:\\[A-Za-z0-9А-Яа-яЁё _.()\\-]+", str(ROOT)))
     module = types.ModuleType("probe_owner")
     sys.modules[module.__name__] = module
     exec(compile(verified("owner_preflight.py"), "owner_preflight.py", "exec"), module.__dict__)
@@ -168,6 +168,7 @@ def main():
             require(initial.refusal() is None)
         mode = args.ci or "measure"
         phase = "controller"
+        sys.stderr.reconfigure(errors="replace")
         print("Локальная метка для восстановления (не отправлять): RelayMeasure" + tag,
               file=sys.stderr, flush=True)
         code, message = launch(mode, tag)
