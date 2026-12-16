@@ -156,25 +156,31 @@ def service_trial(*, console=False):
                 flag = root / "work/ready.txt"
                 if flag.read_bytes() != b"ok":
                     raise RuntimeError("Нет подтверждения записи")
-                if options:
-                    from service_exchange import exercise
-                    exchange = exercise(name, image, server.agent_sid, state,
-                                        lambda code: run(sc, "control", name, str(code)))
-                    if console:
-                        from relay_neighbor import isolated_daemon
-                        with isolated_daemon(root, account, acl, run):
-                            run(sc, "control", name, "129")
-                            marker = root / "work/console.txt"
-                            until = time.monotonic() + 55
-                            while time.monotonic() < until and (not marker.exists() or not marker.stat().st_size):
-                                time.sleep(0.1)
-                            if not marker.is_file():
-                                raise RuntimeError("Нет ответа проверки терминала")
-                            value = marker.read_bytes()[:12]
-                            if value != b"0":
-                                raise RuntimeError("Код проверки терминала", int(value) if value.isdigit() else -1)
-                run(sc, "stop", name)
-                state(1)
+                from contextlib import nullcontext
+                from trial_resources import observe
+                resources = {}
+                with observe(image, state, resources) if options else nullcontext():
+                    if options:
+                        from service_exchange import exercise
+                        exchange = exercise(name, image, server.agent_sid, state,
+                                            lambda code: run(sc, "control", name, str(code)))
+                        if console:
+                            from relay_neighbor import isolated_daemon
+                            with isolated_daemon(root, account, acl, run):
+                                run(sc, "control", name, "129")
+                                marker = root / "work/console.txt"
+                                until = time.monotonic() + 55
+                                while time.monotonic() < until and (not marker.exists() or not marker.stat().st_size):
+                                    time.sleep(0.1)
+                                if not marker.is_file():
+                                    raise RuntimeError("Нет ответа проверки терминала")
+                                value = marker.read_bytes()[:12]
+                                if value != b"0":
+                                    raise RuntimeError("Код проверки терминала", int(value) if value.isdigit() else -1)
+                    run(sc, "stop", name)
+                    state(1)
+                if options and console and resources["processes"] < 6:
+                    raise RuntimeError("Не подтверждён учёт процессов терминала")
                 flag.unlink()
                 if len(server.token_observations) != attempt + 1:
                     raise RuntimeError("Отсутствует результат проверки токена клиента")
@@ -195,7 +201,8 @@ def service_trial(*, console=False):
                 run(sc, "delete", name)
             state(0)
     return {"console_and_proxy_checked": console, "private_relay_checked": console,
-            "offline_edit_verified": console, "exchange": exchange, "starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
+            "offline_edit_verified": console, "exchange": exchange, "resources": resources,
+            "starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
             "client_tokens": server.token_observations,
             "child_verified": True, "decision_channel_denied": True,
             "session_zero_rejected": True, "requests_registered": 0}
