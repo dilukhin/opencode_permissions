@@ -12,7 +12,8 @@ spec.loader.exec_module(trial)
 def data():
     report = dict(created=1, stopped=1, clean=1, removed=1, cycles=10, idle_ms=600000,
                   idle_cpu_100ns=0, resident_bytes=-1, commit_bytes=8192, peak_working_set_bytes=8192,
-                  profile_bytes_1=-1, profile_bytes_10=-1, profile_bytes_after=-1, helper_step=5,
+                  profile_bytes_1=-1, profile_bytes_10=-1, profile_bytes_after=0, helper_step=5,
+                  profile_clear=1, profile_storage_1=-1, profile_storage_10=-1, profile_storage_after=0,
                   total_ms=605000, payload_bytes=1024)
     for i in range(1, 11):
         report["start_ms_%d" % i] = 100
@@ -41,11 +42,12 @@ class ProbeTests(unittest.TestCase):
             del fields[k]
             with self.subTest(field=k):
                 self.assertEqual(trial.interpret("measure", 0, wire(fields))["result"], "unverified")
-        for patch in [dict(clean=0), dict(removed=0), dict(stopped=0), dict(idle_ms=3000), dict(cycles=9)]:
+        for patch in [dict(clean=0), dict(removed=0), dict(profile_clear=0), dict(profile_bytes_after=1024), dict(stopped=0), dict(idle_ms=3000), dict(cycles=9)]:
             self.assertEqual(trial.interpret("measure", 0, wire({**data(), **patch}))["result"], "unverified")
 
     def test_fault_never_passes_for_local_measurement(self):
-        msg = wire(dict(clean=1, stopped=1, created=1, removed=1, stage=90, helper_step=5))
+        msg = wire(dict(clean=1, stopped=1, created=1, removed=1, stage=90, helper_step=5,
+                        profile_clear=1, profile_storage_after=0, profile_bytes_after=0))
         self.assertEqual(trial.interpret("fault", 15, msg)["result"], "completed")
         self.assertEqual(trial.interpret("measure", 15, msg)["result"], "unverified")
 

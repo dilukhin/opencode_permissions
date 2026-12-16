@@ -184,35 +184,93 @@ sealed class RelayMeasure : ServiceBase
         return count == 0 ? -1 : count * Environment.SystemPageSize;
     }
 
-    static long Size(string path, int depth, ref int remaining)
+    static readonly string Parent = Path.Combine(Path.GetDirectoryName(Environment.SystemDirectory), "ServiceProfiles");
+    static readonly string Profile = Path.Combine(Parent, Label);
+    static string Reg(string sid) { return @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid; }
+
+    [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern uint GetCompressedFileSize(string path, out uint high);
+    [DllImport("userenv", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool DeleteProfile(string sid, string path, string computer);
+
+    static bool Missing()
+    {
+        Check((File.GetAttributes(Parent) & FileAttributes.ReparsePoint) == 0);
+        try { File.GetAttributes(Profile); return false; }
+        catch (FileNotFoundException) { return true; }
+        catch (DirectoryNotFoundException) { return true; }
+    }
+
+    static bool Unloaded(string sid)
+    {
+        using (var user = Registry.Users.OpenSubKey(sid))
+        using (var classes = Registry.Users.OpenSubKey(sid + "_Classes"))
+            return user == null && classes == null;
+    }
+
+    static bool Absent(string sid)
+    {
+        using (var key = Registry.LocalMachine.OpenSubKey(Reg(sid)))
+            return key == null && Missing() && Unloaded(sid);
+    }
+
+    static bool Matches(string sid)
+    {
+        if (Missing() || (File.GetAttributes(Profile) & (FileAttributes.Directory | FileAttributes.ReparsePoint))
+                != FileAttributes.Directory) return false;
+        using (var key = Registry.LocalMachine.OpenSubKey(Reg(sid))) {
+            if (key == null) return false;
+            var path = key.GetValue("ProfileImagePath") as string;
+            return String.Equals(path, Profile, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    static void Size(string path, int depth, ref int remaining, ref long total, ref long storage)
     {
         Check(depth <= 24 && --remaining >= 0);
         var attrs = File.GetAttributes(path);
-        if ((attrs & FileAttributes.ReparsePoint) != 0) return 0;
-        if ((attrs & FileAttributes.Directory) == 0) return new FileInfo(path).Length;
-        long total = 0;
+        if ((attrs & FileAttributes.ReparsePoint) != 0) return;
+        if ((attrs & FileAttributes.Directory) == 0) {
+            total = checked(total + new FileInfo(path).Length);
+            uint high;
+            uint low = GetCompressedFileSize(path, out high);
+            if (low == UInt32.MaxValue) storage = -1;
+            else if (storage >= 0) storage = checked(storage + ((long)high << 32) + low);
+            return;
+        }
         foreach (var child in Directory.EnumerateFileSystemEntries(path))
-            total = checked(total + Size(child, depth + 1, ref remaining));
-        return total;
+            Size(child, depth + 1, ref remaining, ref total, ref storage);
     }
-    static long ProfileBytes(string sid)
+
+    static void ProfileBytes(string sid, string tag)
     {
-        // Только выделенный каталог этой службы. Иные пути и ошибки означают неизвестный размер.
+        long total = 0, storage = 0;
         try {
-            string path = Path.Combine(Path.GetDirectoryName(Environment.SystemDirectory), "ServiceProfiles", Label);
-            using (var key = Registry.LocalMachine.OpenSubKey(
-                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid)) {
-                if (key != null) {
-                    var value = key.GetValue("ProfileImagePath") as string;
-                    if (!String.Equals(value, path, StringComparison.OrdinalIgnoreCase)) return -1;
-                }
+            if (!Absent(sid)) {
+                Check(Matches(sid));
+                int remaining = 20000;
+                Size(Profile, 0, ref remaining, ref total, ref storage);
             }
-            try { Check((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0); }
-            catch (DirectoryNotFoundException) { return -1; }
-            catch (FileNotFoundException) { return -1; }
-            int remaining = 20000;
-            return Size(path, 0, ref remaining);
-        } catch { return -1; }
+        } catch { total = storage = -1; }
+        Emit("profile_bytes_" + tag, total);
+        Emit("profile_storage_" + tag, storage);
+    }
+
+    static bool ReleaseProfile(string sid)
+    {
+        // Вызывается только после подтверждения удаления нашей службы и исходного отсутствия профиля.
+        for (int i = 0; i < 50 && !Unloaded(sid); ++i) Thread.Sleep(200);
+        if (Absent(sid)) return true;
+        if (!Unloaded(sid) || !Matches(sid)) return false;
+        if (!DeleteProfile(sid, Profile, null)) {
+            Emit("profile_error", Marshal.GetLastWin32Error());
+            return false;
+        }
+        for (int i = 0; i < 50; ++i) {
+            if (Absent(sid)) return true;
+            Thread.Sleep(100);
+        }
+        return false;
     }
 
     static void Measure(IntPtr service, string sid, string mode)
@@ -234,7 +292,7 @@ sealed class RelayMeasure : ServiceBase
                     Thread.Sleep(1500);
                     var cpu = proc.TotalProcessorTime;
                     watch.Restart();
-                    Thread.Sleep(mode == "measure" ? 600000 : 3000);
+                    Thread.Sleep(mode == "measure" ? 600010 : 3010);
                     Emit("idle_ms", watch.ElapsedMilliseconds);
                     proc.Refresh();
                     Emit("idle_cpu_100ns", (proc.TotalProcessorTime - cpu).Ticks);
@@ -248,7 +306,7 @@ sealed class RelayMeasure : ServiceBase
                 Check(proc.WaitForExit(15000));
                 Emit("stop_ms_" + i, watch.ElapsedMilliseconds);
             }
-            if (i == 1 || i == 10) Emit("profile_bytes_" + i, ProfileBytes(sid));
+            if (i == 1 || i == 10) ProfileBytes(sid, i.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         Check(File.ReadAllText(Private) == "fixture");
         Emit("cycles", 10);
@@ -267,11 +325,13 @@ sealed class RelayMeasure : ServiceBase
                 "\"" + Image + "\"", null, IntPtr.Zero, null, Account, null);
             Native(svc != IntPtr.Zero);
             string sid = null;
-            bool stopped = false, deleted = false;
+            bool stopped = false, deleted = false, fresh = false;
             try {
                 Emit("created", 1);
                 stage = 3;
                 sid = Sid().Value;
+                Check(sid.StartsWith("S-1-5-80-", StringComparison.Ordinal) && Absent(sid));
+                fresh = true;
                 var rights = Marshal.StringToHGlobalUni("SeChangeNotifyPrivilege\0\0");
                 try { Native(ChangeServiceConfig2(svc, 6, ref rights)); }
                 finally { Marshal.FreeHGlobal(rights); }
@@ -297,7 +357,12 @@ sealed class RelayMeasure : ServiceBase
                     bool gone = deleted && Gone(manager);
                     Emit("stopped", stopped ? 1 : 0);
                     Emit("removed", gone ? 1 : 0);
-                    if (sid != null) Emit("profile_bytes_after", ProfileBytes(sid));
+                    if (fresh && stopped && gone) {
+                        bool cleared = false;
+                        try { cleared = ReleaseProfile(sid); } catch { }
+                        Emit("profile_clear", cleared ? 1 : 0);
+                        ProfileBytes(sid, "after");
+                    }
                     Check(stopped && gone);
                 }
             }
