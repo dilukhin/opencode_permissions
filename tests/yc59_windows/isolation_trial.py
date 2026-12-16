@@ -41,7 +41,7 @@ def trial_server(account, name):
         raise ledger.Refusal("NO_TRIAL_OPERATIONS")
 
     return pipe.Server(ledger, pipe.current_sid(), agent_sid, "trial", name, name,
-                       canonicalizer=refuse)
+                       canonicalizer=refuse, token_observations=[])
 
 
 def service_trial():
@@ -115,7 +115,7 @@ def service_trial():
                 run(acl, target, "/grant", account + ":RX")
             run(acl, root / "work", "/grant", account + ":(OI)(CI)M")
             server = trial_server(account, name)
-            for _ in range(2):
+            for attempt in range(2):
                 run(sc, "start", name)
                 state(4)
                 flag = root / "work/ready.txt"
@@ -124,6 +124,8 @@ def service_trial():
                 run(sc, "stop", name)
                 state(1)
                 flag.unlink()
+                if len(server.token_observations) != attempt + 1:
+                    raise RuntimeError("Отсутствует результат проверки токена клиента")
                 if server.errors or server.ledger.entries or server.origins:
                     raise RuntimeError("Нарушена изоляция запроса")
             if (root / "owner.txt").read_bytes() != b"fixture":
@@ -137,6 +139,7 @@ def service_trial():
                 run(sc, "delete", name)
             state(0)
     return {"starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
+            "standard_client_token": server.token_observations,
             "child_verified": True, "decision_channel_denied": True,
             "session_zero_rejected": True, "requests_registered": 0}
 

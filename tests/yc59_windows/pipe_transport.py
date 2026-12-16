@@ -92,13 +92,25 @@ def current_sid():
         close(token)
 
 
-def peer_principal(pipe):
+def peer_principal(pipe, *, observations=None):
     # Must follow successful ReadFile: Windows authenticates the LAST READ message.
     checked(impersonate(pipe))
     token = W.HANDLE()
     try:
         checked(open_thread_token(current_thread(), 8, True, C.byref(token)))
-        return boundary.from_token(token)
+        principal = boundary.from_token(token)
+        # Только для одноразового опыта. Маркер доступа не покидает эту функцию.
+        # Наблюдение не участвует в принятии решения и не заменяет admit.
+        if observations is not None:
+            try:
+                boundary.require_standard_agent_token(token)
+            except boundary.BoundaryError as error:
+                if str(error) != "STANDARD_AGENT_TOKEN_REQUIRED":
+                    raise
+                observations.append(False)
+            else:
+                observations.append(True)
+        return principal
     finally:
         if token:
             close(token)
@@ -153,13 +165,14 @@ def call(address, request, expected_pid):
 class Server:
     def __init__(self, core, owner_sid, agent_sid, policy, host, prefix, *, ttl=60,
                  canonicalizer=None, consume_check=None, consume_handler=None,
-                 require_separate_sessions=True):
+                 require_separate_sessions=True, token_observations=None):
         self.core = core
         self.owner = boundary.current()
         if self.owner.sid != owner_sid:
             raise boundary.BoundaryError("OWNER_TOKEN_MISMATCH")
         self.agent_sid, self.require_separate_sessions = agent_sid, require_separate_sessions
         self.origins = {}
+        self.token_observations = token_observations
         hooks = {} if canonicalizer is None else {"canonicalizer": canonicalizer}
         self.ledger = core.Ledger(owner_sid, [agent_sid], policy, host, ttl=ttl,
                                   consume_check=consume_check, **hooks)
@@ -194,7 +207,9 @@ class Server:
                     raise C.WinError(C.get_last_error())
                 try:
                     raw = receive(handle)
-                    peer = peer_principal(handle)
+                    peer = peer_principal(
+                        handle, observations=self.token_observations if channel == "agent" else None
+                    )
                     sid = peer.sid
                     if channel == "agent" and self.require_separate_sessions:
                         boundary.admit(self.owner, peer, self.agent_sid)
