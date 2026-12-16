@@ -123,10 +123,16 @@ def token_observation(token):
 
 def peer_principal(pipe, *, observations=None):
     # Must follow successful ReadFile: Windows authenticates the LAST READ message.
-    checked(impersonate(pipe))
     token = W.HANDLE()
     try:
-        checked(open_thread_token(current_thread(), 8, True, C.byref(token)))
+        checked(impersonate(pipe))
+        try:
+            checked(open_thread_token(current_thread(), 8, True, C.byref(token)))
+        finally:
+            # Как в tools/windows_owner_pipe.py, запросы к службе безопасности
+            # выполняет сервер. Дескриптор по-прежнему указывает на клиента.
+            if not revert():
+                os._exit(70)
         principal = boundary.from_token(token)
         # Только для одноразового опыта. Маркер доступа не покидает эту функцию.
         # Наблюдение не участвует в принятии решения и не заменяет admit.
@@ -136,8 +142,6 @@ def peer_principal(pipe, *, observations=None):
     finally:
         if token:
             close(token)
-        if not revert():
-            os._exit(70)  # Never continue in a client's security context.
 
 
 def peer_sid(pipe):

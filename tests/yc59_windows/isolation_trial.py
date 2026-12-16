@@ -133,6 +133,8 @@ def service_trial():
                     raise RuntimeError("Отсутствует результат проверки токена клиента")
                 if options and server.token_observations[-1]["integrity"] != 8192:
                     raise RuntimeError("Потомок не унаследовал ограничение целостности")
+                if options and not server.token_observations[-1]["standard"]:
+                    raise RuntimeError("Токен после ограничения не прошёл проверку прав")
                 if server.errors or server.ledger.entries or server.origins:
                     raise RuntimeError("Нарушена изоляция запроса")
             if (root / "owner.txt").read_bytes() != b"fixture":
