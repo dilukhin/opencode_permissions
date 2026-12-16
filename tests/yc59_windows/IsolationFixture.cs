@@ -53,7 +53,7 @@ sealed class IsolationFixture : ServiceBase
             {
                 child.Kill();
                 child.WaitForExit(2000);
-                throw new TimeoutException();
+                throw new System.TimeoutException();
             }
             if (child.ExitCode != 0)
                 throw new InvalidOperationException();
