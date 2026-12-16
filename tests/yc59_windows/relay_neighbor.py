@@ -36,13 +36,15 @@ def isolated_daemon(root, account, acl, run):
         env = {k: v for k, v in os.environ.items() if k.upper() in {
             "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "APPDATA"}}
         env["LOCALAPPDATA"] = home
-        with subprocess.Popen([sys.executable, "-I", "-B", str(runner)], cwd=source, env=env,
+        with subprocess.Popen([sys.executable, "-I", "-B", "-X", "utf8", str(runner)], cwd=source, env=env,
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL) as child:
             try:
                 until = time.monotonic() + 10
                 while not path.exists() and child.poll() is None and time.monotonic() < until:
                     time.sleep(0.05)
+                if child.poll() is not None or not path.is_file():
+                    raise RuntimeError("Тестовый relay не зарегистрирован", child.poll())
                 data = json.loads(path.read_bytes())
                 port = data["daemon_port"]
                 if (data["pid"] != child.pid or child.poll() is not None
