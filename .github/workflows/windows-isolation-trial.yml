@@ -5,6 +5,7 @@ on:
       - '.github/workflows/windows-isolation-trial.yml'
       - 'tests/yc59_windows/isolation_trial.py'
       - 'tests/yc59_windows/pipe_transport.py'
+      - 'tests/yc59_windows/windows_account.py'
       - 'tools/windows_owner_boundary.py'
       - 'runtime/approval_owner/ledger.py'
       - 'tests/yc59_windows/IsolationFixture.cs'
@@ -20,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        trial: [service, container]
+        trial: [service, container, local]
     steps:
       - uses: actions/checkout@v6
         with:

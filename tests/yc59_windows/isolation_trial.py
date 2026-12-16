@@ -139,9 +139,76 @@ def service_trial():
                 run(sc, "delete", name)
             state(0)
     return {"starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
-            "standard_client_token": server.token_observations,
+            "client_tokens": server.token_observations,
             "child_verified": True, "decision_channel_denied": True,
             "session_zero_rejected": True, "requests_registered": 0}
+
+
+def local_account_trial():
+    """Проверяем только типы входа и маркер временной записи, без установки службы."""
+    hosted()
+    import pipe_transport as p
+    from windows_account import TemporaryAccount, logon
+
+    class Attributes(C.Structure):
+        _fields_ = [("length", W.ULONG), ("root", W.HANDLE), ("name", C.c_void_p),
+                    ("flags", W.ULONG), ("security", C.c_void_p), ("qos", C.c_void_p)]
+
+    class UnicodeString(C.Structure):
+        _fields_ = [("length", W.USHORT), ("maximum", W.USHORT), ("buffer", W.LPWSTR)]
+
+    policy = W.HANDLE()
+    attrs = Attributes()
+    attrs.length = C.sizeof(attrs)
+    open_policy = p.api(p.A, "LsaOpenPolicy", W.LONG, C.c_void_p, C.POINTER(Attributes),
+                        W.ULONG, C.POINTER(W.HANDLE))
+    add = p.api(p.A, "LsaAddAccountRights", W.LONG, W.HANDLE, C.c_void_p,
+                C.POINTER(UnicodeString), W.ULONG)
+    remove = p.api(p.A, "LsaRemoveAccountRights", W.LONG, W.HANDLE, C.c_void_p,
+                   C.c_ubyte, C.POINTER(UnicodeString), W.ULONG)
+    close_policy = p.api(p.A, "LsaClose", W.LONG, W.HANDLE)
+    convert = p.api(p.A, "ConvertStringSidToSidW", W.BOOL, W.LPCWSTR, C.POINTER(C.c_void_p))
+
+    def check(status):
+        if status:
+            raise RuntimeError("Ошибка политики временной записи", status)
+
+    names = ("SeServiceLogonRight", "SeDenyInteractiveLogonRight",
+             "SeDenyRemoteInteractiveLogonRight", "SeDenyNetworkLogonRight")
+    rights = (UnicodeString * len(names))(
+        *(UnicodeString(len(key) * 2, len(key) * 2 + 2, key) for key in names))
+    with TemporaryAccount() as account:
+        sid = C.c_void_p()
+        if not account.created or account.sid == p.current_sid():
+            raise RuntimeError("Не подтверждена отдельная запись")
+        p.checked(convert(account.sid, C.byref(sid)))
+        try:
+            check(open_policy(None, C.byref(attrs), 0x810, C.byref(policy)))
+            try:
+                check(add(policy, sid, rights, len(rights)))
+                try:
+                    token = W.HANDLE()
+                    if logon(account.name, ".", account.password, 2, 0, C.byref(token)):
+                        p.close(token)
+                        raise RuntimeError("Интерактивный вход не заблокирован")
+                    if C.get_last_error() != 1385:
+                        raise C.WinError(C.get_last_error())
+                    p.checked(logon(account.name, ".", account.password, 5, 0, C.byref(token)))
+                    try:
+                        identity = p.boundary.from_token(token)
+                        if identity.sid != account.sid:
+                            raise RuntimeError("Изменилась учётная запись")
+                        facts = p.token_observation(token)
+                    finally:
+                        p.close(token)
+                finally:
+                    check(remove(policy, sid, 0, rights, len(rights)))
+            finally:
+                check(close_policy(policy))
+        finally:
+            p.local_free(sid)
+    return {"interactive_denied": True, "service_logon": True, "token": facts,
+            "session": identity.session_id, "temporary_account_removed": True}
 
 
 def container_trial():
@@ -224,5 +291,6 @@ def container_trial():
 if __name__ == "__main__":
     import sys
     hosted()
-    trial = {"service": service_trial, "container": container_trial}[sys.argv[1]]
+    trial = {"service": service_trial, "container": container_trial,
+             "local": local_account_trial}[sys.argv[1]]
     print(json.dumps({"observation": trial(), "deployment_authorized": False}))

@@ -92,6 +92,35 @@ def current_sid():
         close(token)
 
 
+def token_observation(token):
+    """Только признаки прав. Ошибка чтения не равна штатному отказу."""
+    def scalar(kind):
+        value, length = W.DWORD(), W.DWORD()
+        checked(token_info(token, kind, C.byref(value), C.sizeof(value), C.byref(length)))
+        if length.value != C.sizeof(value):
+            raise ValueError("TOKEN_SIZE")
+        return value.value
+
+    data, length = C.create_string_buffer(256), W.DWORD()
+    checked(token_info(token, 25, data, C.sizeof(data), C.byref(length)))
+    sid = W.LPWSTR()
+    checked(sid_string(C.cast(data, C.POINTER(C.c_void_p))[0], C.byref(sid)))
+    try:
+        integrity = int(sid.value.rsplit("-", 1)[1])
+    finally:
+        local_free(C.cast(sid, C.c_void_p))
+    try:
+        boundary.require_standard_agent_token(token)
+    except boundary.BoundaryError as error:
+        if str(error) != "STANDARD_AGENT_TOKEN_REQUIRED":
+            raise
+        standard = False
+    else:
+        standard = True
+    return {"standard": standard, "integrity": integrity, "elevated": bool(scalar(20)),
+            "default_elevation_type": scalar(18) == 1}
+
+
 def peer_principal(pipe, *, observations=None):
     # Must follow successful ReadFile: Windows authenticates the LAST READ message.
     checked(impersonate(pipe))
@@ -102,14 +131,7 @@ def peer_principal(pipe, *, observations=None):
         # Только для одноразового опыта. Маркер доступа не покидает эту функцию.
         # Наблюдение не участвует в принятии решения и не заменяет admit.
         if observations is not None:
-            try:
-                boundary.require_standard_agent_token(token)
-            except boundary.BoundaryError as error:
-                if str(error) != "STANDARD_AGENT_TOKEN_REQUIRED":
-                    raise
-                observations.append(False)
-            else:
-                observations.append(True)
+            observations.append(token_observation(token))
         return principal
     finally:
         if token:
