@@ -5,6 +5,7 @@ on:
       - '.github/workflows/windows-isolation-trial.yml'
       - 'tests/yc59_windows/isolation_trial.py'
       - 'tests/yc59_windows/service_exchange.py'
+      - 'tests/yc59_windows/console_trial.py'
       - 'tools/windows_owner_pipe.py'
       - 'tests/yc59_windows/pipe_transport.py'
       - 'tests/yc59_windows/windows_account.py'
@@ -23,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        trial: [service, container, local]
+        trial: [service, container, local, console]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -31,5 +32,22 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+      - name: Получить проверяемый код обёртки
+        if: matrix.trial == 'console'
+        uses: actions/checkout@v6
+        with:
+          repository: dilukhin/agent-toolchain
+          ref: a8848a002594e4d83932f3bf2bd47f1ee1603112
+          path: downstream
+          persist-credentials: false
+      - name: Сверить архив OpenCode 2.4.6
+        if: matrix.trial == 'console'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'opencode.zip'
+          Invoke-WebRequest 'https://github.com/anomalyco/opencode/releases/download/v2.4.6/opencode-windows-x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad') { throw 'Неверная сумма архива' }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'console-bin')
       - name: Проверить идентичность в одноразовой Windows
         run: python tests/yc59_windows/isolation_trial.py ${{ matrix.trial }}

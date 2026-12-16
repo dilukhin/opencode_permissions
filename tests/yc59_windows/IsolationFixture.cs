@@ -145,9 +145,38 @@ sealed class IsolationFixture : ServiceBase
         throw new System.TimeoutException();
     }
 
+    static void CheckConsole()
+    {
+        var python = File.ReadAllText(Path.Combine(Root, "python.txt"));
+        var start = new ProcessStartInfo(python, "-I -B -S console_trial.py") {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Root
+        };
+        var env = start.EnvironmentVariables;
+        env.Clear();
+        var system = Environment.GetEnvironmentVariable("SystemRoot");
+        env["SystemRoot"] = system;
+        env["WINDIR"] = system;
+        env["COMSPEC"] = Path.Combine(system, "System32", "cmd.exe");
+        env["PATH"] = Path.Combine(Root, ".opencode", "bin") + ";" + Path.Combine(system, "System32");
+        env["PATHEXT"] = ".EXE;.CMD";
+        env["USERPROFILE"] = env["HOME"] = Root;
+        env["TEMP"] = env["TMP"] = Path.Combine(Root, "work");
+        foreach (var key in new string[] {"APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME",
+                                          "XDG_DATA_HOME","XDG_CACHE_HOME","XDG_STATE_HOME"})
+            env[key] = Path.Combine(Root, "work", key);
+        env["RELAY_CONSOLE_FIXTURE"] = "1";
+        env["OPENCODE_DISABLE_MODELS_FETCH"] = "1";
+        using (var probe = Process.Start(start))
+        {
+            if (!probe.WaitForExit(50000)) { probe.Kill(); return; }
+            File.WriteAllText(Path.Combine(Root, "work", "console.txt"), probe.ExitCode.ToString());
+        }
+    }
+
     protected override void OnCustomCommand(int command)
     {
         // Только фиксированный опыт, без разбора пользовательской команды.
+        if (command == 129) { CheckConsole(); return; }
         if (command != 128) return;
         var start = new ProcessStartInfo(Image, "other") {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Root

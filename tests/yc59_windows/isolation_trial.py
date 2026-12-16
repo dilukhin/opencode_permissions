@@ -44,7 +44,29 @@ def trial_server(account, name):
                        canonicalizer=refuse, token_observations=[])
 
 
-def service_trial():
+def prepare_console(root, account, acl, run):
+    import shutil
+    import sys
+    package = root / "toolchain"
+    package.mkdir()
+    source = Path(__file__).resolve().parents[2] / "downstream"
+    for path in source.glob("*.py"):
+        shutil.copyfile(path, package / path.name)
+    shutil.copyfile(source / "config_data.json", package / "config_data.json")
+    script = root / "console_trial.py"
+    shutil.copyfile(Path(__file__).with_name(script.name), script)
+    python = root / "python.txt"
+    python.write_text(sys.executable, encoding="utf-8")
+    target = root / ".opencode/bin/opencode.exe"
+    target.parent.mkdir(parents=True)
+    shutil.copyfile(Path(os.environ["RUNNER_TEMP"]) / "console-bin/opencode.exe", target)
+    for directory in (root / ".opencode", package):
+        run(acl, directory, "/grant", account + ":(OI)(CI)RX")
+    for path in (script, python):
+        run(acl, path, "/grant", account + ":RX")
+
+
+def service_trial(*, console=False):
     hosted()
     system = Path(os.environ["SystemRoot"])
     sc = system / "System32/sc.exe"
@@ -117,6 +139,8 @@ def service_trial():
             for target in (image, root / "code.txt"):
                 run(acl, target, "/grant", account + ":RX")
             run(acl, root / "work", "/grant", account + ":(OI)(CI)M")
+            if console:
+                prepare_console(root, account, acl, run)
             server = trial_server(account, name)
             for attempt, options in enumerate(((), ("medium",))):
                 run(sc, "start", name, *options)
@@ -133,6 +157,17 @@ def service_trial():
                     from service_exchange import exercise
                     exchange = exercise(name, image, server.agent_sid, state,
                                         lambda code: run(sc, "control", name, str(code)))
+                    if console:
+                        run(sc, "control", name, "129")
+                        marker = root / "work/console.txt"
+                        until = time.monotonic() + 55
+                        while time.monotonic() < until and (not marker.exists() or not marker.stat().st_size):
+                            time.sleep(0.1)
+                        if not marker.is_file():
+                            raise RuntimeError("Нет ответа проверки терминала")
+                        value = marker.read_bytes()[:12]
+                        if value != b"0":
+                            raise RuntimeError("Код проверки терминала", int(value) if value.isdigit() else -1)
                 run(sc, "stop", name)
                 state(1)
                 flag.unlink()
@@ -154,7 +189,7 @@ def service_trial():
             finally:
                 run(sc, "delete", name)
             state(0)
-    return {"exchange": exchange, "starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
+    return {"console_and_proxy_checked": console, "exchange": exchange, "starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
             "client_tokens": server.token_observations,
             "child_verified": True, "decision_channel_denied": True,
             "session_zero_rejected": True, "requests_registered": 0}
@@ -308,5 +343,5 @@ if __name__ == "__main__":
     import sys
     hosted()
     trial = {"service": service_trial, "container": container_trial,
-             "local": local_account_trial}[sys.argv[1]]
+             "local": local_account_trial, "console": lambda: service_trial(console=True)}[sys.argv[1]]
     print(json.dumps({"observation": trial(), "deployment_authorized": False}))
