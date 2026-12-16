@@ -1,0 +1,178 @@
+"""Одноразовый опыт на GitHub Actions. Не устанавливать на рабочем компьютере."""
+
+import ctypes as C
+from ctypes import wintypes as W
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import time
+
+
+def hosted():
+    if (os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"):
+        raise RuntimeError("Требуется одноразовая Windows в GitHub Actions")
+
+
+def service_trial():
+    hosted()
+    system = Path(os.environ["SystemRoot"])
+    sc = system / "System32/sc.exe"
+    acl = system / "System32/icacls.exe"
+    compiler = system / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    name = "RelayProof" + secrets.token_hex(12)
+    account = "NT SERVICE\\" + name
+
+    def run(*cmd):
+        return subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+
+    def state(want):
+        # SERVICE_STATUS_PROCESS.dwCurrentState, без разбора локализованного текста.
+        api = C.WinDLL("advapi32", use_last_error=True)
+        api.OpenSCManagerW.argtypes = [W.LPCWSTR, W.LPCWSTR, W.DWORD]
+        api.OpenSCManagerW.restype = W.HANDLE
+        api.OpenServiceW.argtypes = [W.HANDLE, W.LPCWSTR, W.DWORD]
+        api.OpenServiceW.restype = W.HANDLE
+        api.CloseServiceHandle.argtypes = [W.HANDLE]
+        api.QueryServiceStatusEx.argtypes = [W.HANDLE, C.c_int, C.c_void_p, W.DWORD, C.POINTER(W.DWORD)]
+        manager = api.OpenSCManagerW(None, None, 1)
+        if not manager:
+            raise C.WinError(C.get_last_error())
+        handle = None
+        try:
+            handle = api.OpenServiceW(manager, name, 4)
+            if not handle:
+                if want == 0 and C.get_last_error() == 1060:
+                    return
+                raise C.WinError(C.get_last_error())
+            buf = (W.DWORD * 9)()
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if not api.QueryServiceStatusEx(handle, 0, buf, C.sizeof(buf), C.byref(W.DWORD())):
+                    raise C.WinError(C.get_last_error())
+                if buf[1] == want:
+                    return
+                time.sleep(0.1)
+            raise RuntimeError("Не подтверждено состояние службы", buf[1], buf[5], buf[6])
+        finally:
+            if handle:
+                api.CloseServiceHandle(handle)
+            api.CloseServiceHandle(manager)
+
+    with tempfile.TemporaryDirectory(prefix="relay-proof-", dir=os.environ["ProgramData"]) as directory:
+        root = Path(directory)
+        run(acl, root, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F")
+        image = root / (name + ".exe")
+        run(compiler, "/nologo", "/target:exe", "/reference:System.ServiceProcess.dll",
+            "/out:" + str(image), Path(__file__).with_name("IsolationFixture.cs"))
+        (root / "work").mkdir()
+        for file in ("owner.txt", "code.txt"):
+            (root / file).write_text("fixture", encoding="ascii")
+        run(sc, "create", name, "binPath=", '"' + str(image) + '"', "start=", "demand", "obj=", account)
+        try:
+            run(sc, "privs", name, "SeChangeNotifyPrivilege")
+            run(acl, root, "/grant", account + ":RX")
+            for target in (image, root / "code.txt"):
+                run(acl, target, "/grant", account + ":RX")
+            run(acl, root / "work", "/grant", account + ":(OI)(CI)M")
+            for _ in range(2):
+                run(sc, "start", name)
+                state(4)
+                flag = root / "work/ready.txt"
+                if flag.read_bytes() != b"ok":
+                    raise RuntimeError("Нет подтверждения записи")
+                run(sc, "stop", name)
+                state(1)
+                flag.unlink()
+            if (root / "owner.txt").read_bytes() != b"fixture":
+                raise RuntimeError("Изменены контрольные данные")
+        finally:
+            # Только служба, созданная этим вызовом. Автозапуска нет.
+            subprocess.run([sc, "stop", name], capture_output=True, timeout=20)
+            try:
+                state(1)
+            finally:
+                run(sc, "delete", name)
+            state(0)
+    return {"starts": 2, "session": 0, "private_file_denied": True, "service_removed": True}
+
+
+def container_trial():
+    hosted()
+    import pipe_transport as p
+    from windows_account import StartupInfo, ProcessInfo, wait, terminate
+
+    class Extended(C.Structure):
+        _fields_ = [("base", StartupInfo), ("attributes", C.c_void_p)]
+
+    class Capabilities(C.Structure):
+        _fields_ = [("sid", C.c_void_p), ("caps", C.c_void_p), ("count", W.DWORD), ("reserved", W.DWORD)]
+
+    user = C.WinDLL("userenv", use_last_error=True)
+    pointer, size = C.c_void_p, C.c_size_t
+    create = p.api(user, "CreateAppContainerProfile", C.c_long, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR,
+                   pointer, W.DWORD, C.POINTER(pointer))
+    delete = p.api(user, "DeleteAppContainerProfile", C.c_long, W.LPCWSTR)
+    free = p.api(p.A, "FreeSid", pointer, pointer)
+    init = p.api(p.K, "InitializeProcThreadAttributeList", W.BOOL, pointer, W.DWORD, W.DWORD, C.POINTER(size))
+    update = p.api(p.K, "UpdateProcThreadAttribute", W.BOOL, pointer, W.DWORD, size, pointer, size, pointer, pointer)
+    clear = p.api(p.K, "DeleteProcThreadAttributeList", None, pointer)
+    launch = p.api(p.K, "CreateProcessW", W.BOOL, W.LPCWSTR, W.LPWSTR, pointer, pointer,
+                   W.BOOL, W.DWORD, pointer, W.LPCWSTR, C.POINTER(Extended), C.POINTER(ProcessInfo))
+    name, sid = "RelayProof." + secrets.token_hex(12), pointer()
+    result = create(name, name, name, None, 0, C.byref(sid))
+    if result:
+        raise RuntimeError("Не создан одноразовый AppContainer", result)
+    try:
+        n = size()
+        init(None, 1, 0, C.byref(n))
+        if not 0 < n.value <= 65536:
+            raise RuntimeError("Неожиданный размер атрибутов")
+        attributes = C.create_string_buffer(n.value)
+        p.checked(init(attributes, 1, 0, C.byref(n)))
+        try:
+            caps = Capabilities(sid, None, 0, 0)
+            p.checked(update(attributes, 0, 0x20009, C.byref(caps), C.sizeof(caps), None, None))
+            intro, process = Extended(), ProcessInfo()
+            intro.base.cb = C.sizeof(intro)
+            intro.attributes = C.addressof(attributes)
+            root = os.environ["SystemRoot"]
+            system = Path(root) / "System32"
+            # Только системная утилита с фиксированной справкой. Не наследовать среду CI.
+            environment = C.create_unicode_buffer("SystemRoot=" + root + "\0WINDIR=" + root + "\0\0")
+            p.checked(launch(str(system / "whoami.exe"), C.create_unicode_buffer("whoami.exe /?"),
+                             None, None, False, 0x08080400, environment, str(system),
+                             C.byref(intro), C.byref(process)))
+            token = W.HANDLE()
+            try:
+                p.checked(p.open_process_token(process.process, 8, C.byref(token)))
+                flag, length = W.DWORD(), W.DWORD()
+                p.checked(p.token_info(token, 29, C.byref(flag), C.sizeof(flag), C.byref(length)))
+                if flag.value != 1 or p.token_sid(token) != p.current_sid():
+                    raise RuntimeError("Не подтверждён токен AppContainer с тем же SID пользователя")
+            finally:
+                if token:
+                    p.close(token)
+                if wait(process.process, 5000) != 0:
+                    terminate(process.process, 1)
+                    wait(process.process, 5000)
+                p.close(process.thread)
+                p.close(process.process)
+        finally:
+            clear(attributes)
+    finally:
+        free(sid)
+        result = delete(name)
+        if result:
+            raise RuntimeError("Не удалён временный профиль", result)
+    return {"package_token": True, "same_user": True, "distinct_user_admission": False}
+
+
+if __name__ == "__main__":
+    import sys
+    hosted()
+    trial = {"service": service_trial, "container": container_trial}[sys.argv[1]]
+    print(json.dumps({"observation": trial(), "deployment_authorized": False}))

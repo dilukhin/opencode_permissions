@@ -1,0 +1,29 @@
+name: Windows isolation trial
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-isolation-trial.yml'
+      - 'tests/yc59_windows/isolation_trial.py'
+      - 'tests/yc59_windows/IsolationFixture.cs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [service, container]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Проверить идентичность в одноразовой Windows
+        run: python tests/yc59_windows/isolation_trial.py ${{ matrix.trial }}
