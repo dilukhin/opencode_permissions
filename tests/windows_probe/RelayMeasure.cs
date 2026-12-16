@@ -157,7 +157,7 @@ sealed class RelayMeasure : ServiceBase
             }
             Thread.Sleep(100);
         }
-        throw new TimeoutException();
+        throw new System.TimeoutException();
     }
     static bool Gone(IntPtr manager)
     {
