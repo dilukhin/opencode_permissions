@@ -39,9 +39,50 @@ sealed class IsolationFixture : ServiceBase
         return stage;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    struct MandatoryLabel
+    {
+        public IntPtr Sid;
+        public uint Attributes;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr process, uint access, out SafeFileHandle token);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool SetTokenInformation(SafeFileHandle token, int kind,
+        ref MandatoryLabel label, int size);
+
+    // Уменьшаем уровень целостности собственного процесса до запуска потомка.
+    // Единственная метка заранее задана. Дескриптор закрывается до Process.Start.
+    static void LowerIntegrity()
+    {
+        var medium = new SecurityIdentifier("S-1-16-8192");
+        SafeFileHandle token;
+        if (!OpenProcessToken(Process.GetCurrentProcess().Handle, 0x80, out token))
+            throw new InvalidOperationException();
+        using (token)
+        {
+            var bytes = new byte[medium.BinaryLength];
+            medium.GetBinaryForm(bytes, 0);
+            var buffer = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+            try
+            {
+                var label = new MandatoryLabel { Sid = buffer.AddrOfPinnedObject(), Attributes = 0x20 };
+                if (!SetTokenInformation(token, 25, ref label, Marshal.SizeOf(label) + bytes.Length))
+                    throw new InvalidOperationException();
+            }
+            finally { buffer.Free(); }
+        }
+    }
+
     protected override void OnStart(string[] args)
     {
         VerifyAccess();
+        if (args.Length == 1 && args[0] == "medium")
+            LowerIntegrity();
+        else if (args.Length != 0)
+            throw new InvalidOperationException();
         var start = new ProcessStartInfo(Image, "child") {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Root
         };

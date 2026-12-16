@@ -115,8 +115,8 @@ def service_trial():
                 run(acl, target, "/grant", account + ":RX")
             run(acl, root / "work", "/grant", account + ":(OI)(CI)M")
             server = trial_server(account, name)
-            for attempt in range(2):
-                run(sc, "start", name)
+            for attempt, options in enumerate(((), ("medium",))):
+                run(sc, "start", name, *options)
                 state(4)
                 flag = root / "work/ready.txt"
                 if flag.read_bytes() != b"ok":
@@ -126,6 +126,8 @@ def service_trial():
                 flag.unlink()
                 if len(server.token_observations) != attempt + 1:
                     raise RuntimeError("Отсутствует результат проверки токена клиента")
+                if options and server.token_observations[-1]["integrity"] != 8192:
+                    raise RuntimeError("Потомок не унаследовал ограничение целостности")
                 if server.errors or server.ledger.entries or server.origins:
                     raise RuntimeError("Нарушена изоляция запроса")
             if (root / "owner.txt").read_bytes() != b"fixture":
