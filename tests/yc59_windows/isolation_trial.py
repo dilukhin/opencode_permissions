@@ -142,7 +142,13 @@ def container_trial():
             root = os.environ["SystemRoot"]
             system = Path(root) / "System32"
             # Только системная утилита с фиксированной справкой. Не наследовать среду CI.
-            environment = C.create_unicode_buffer("SystemRoot=" + root + "\0WINDIR=" + root + "\0\0")
+            # Windows строит каталоги пакета на основе профильных переменных.
+            # Не передавать секреты и параметры сборки из среды процесса.
+            allowed = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "USERPROFILE", "APPDATA",
+                       "LOCALAPPDATA", "PROGRAMDATA", "TEMP", "TMP", "HOMEDRIVE", "HOMEPATH",
+                       "PROGRAMFILES", "PROGRAMFILES(X86)", "PUBLIC", "USERNAME", "USERDOMAIN"}
+            values = [f"{k}={v}" for k, v in os.environ.items() if k.upper() in allowed]
+            environment = C.create_unicode_buffer("\0".join(sorted(values, key=str.upper)) + "\0\0")
             p.checked(launch(str(system / "whoami.exe"), C.create_unicode_buffer("whoami.exe /?"),
                              None, None, False, 0x08080400, environment, str(system),
                              C.byref(intro), C.byref(process)))
