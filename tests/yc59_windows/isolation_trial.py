@@ -17,6 +17,33 @@ def hosted():
         raise RuntimeError("Требуется одноразовая Windows в GitHub Actions")
 
 
+def trial_server(account, name):
+    """Реальный канал и журнал, без допустимых операций и исполнителя."""
+    import sys
+    import pipe_transport as pipe
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from runtime.approval_owner import ledger
+
+    lookup = pipe.api(pipe.A, "LookupAccountNameW", W.BOOL, W.LPCWSTR, W.LPCWSTR,
+                      C.c_void_p, C.POINTER(W.DWORD), W.LPWSTR, C.POINTER(W.DWORD),
+                      C.POINTER(W.DWORD))
+    sid, domain = C.create_string_buffer(68), C.create_unicode_buffer(256)
+    pipe.checked(lookup(".", account, sid, C.byref(W.DWORD(len(sid))),
+                        domain, C.byref(W.DWORD(len(domain))), C.byref(W.DWORD())))
+    result = W.LPWSTR()
+    pipe.checked(pipe.sid_string(sid, C.byref(result)))
+    try:
+        agent_sid = result.value
+    finally:
+        pipe.local_free(C.cast(result, C.c_void_p))
+
+    def refuse(*args, **kwargs):
+        raise ledger.Refusal("NO_TRIAL_OPERATIONS")
+
+    return pipe.Server(ledger, pipe.current_sid(), agent_sid, "trial", name, name,
+                       canonicalizer=refuse)
+
+
 def service_trial():
     hosted()
     system = Path(os.environ["SystemRoot"])
@@ -55,6 +82,14 @@ def service_trial():
                     raise C.WinError(C.get_last_error())
                 if buf[1] == want:
                     return
+                if want == 4 and buf[1] == 1:
+                    failure = root / "work/failure.txt"
+                    if failure.exists():
+                        import re
+                        code = failure.read_bytes()[:32]
+                        if re.fullmatch(rb"[34]/-?[0-9]{1,10}", code):
+                            raise RuntimeError("Этап и код ошибки потомка", code)
+                    break
                 time.sleep(0.1)
             raise RuntimeError("Не подтверждено состояние службы", buf[1], buf[5], buf[6])
         finally:
@@ -78,6 +113,7 @@ def service_trial():
             for target in (image, root / "code.txt"):
                 run(acl, target, "/grant", account + ":RX")
             run(acl, root / "work", "/grant", account + ":(OI)(CI)M")
+            server = trial_server(account, name)
             for _ in range(2):
                 run(sc, "start", name)
                 state(4)
@@ -87,6 +123,8 @@ def service_trial():
                 run(sc, "stop", name)
                 state(1)
                 flag.unlink()
+                if server.errors or server.ledger.entries or server.origins:
+                    raise RuntimeError("Нарушена изоляция запроса")
             if (root / "owner.txt").read_bytes() != b"fixture":
                 raise RuntimeError("Изменены контрольные данные")
         finally:
@@ -97,7 +135,9 @@ def service_trial():
             finally:
                 run(sc, "delete", name)
             state(0)
-    return {"starts": 2, "session": 0, "private_file_denied": True, "service_removed": True}
+    return {"starts": 2, "session": 0, "private_file_denied": True, "service_removed": True,
+            "child_verified": True, "decision_channel_denied": True,
+            "session_zero_rejected": True, "requests_registered": 0}
 
 
 def container_trial():
