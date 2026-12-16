@@ -39,6 +39,10 @@ sealed class RelayMeasure : ServiceBase
         try {
             Check(new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator));
             Check(Process.GetCurrentProcess().SessionId != 0 || args[0] != "measure");
+            stage = 10;
+            long template = TemplateBytes();
+            Emit("template_bytes", template);
+            if (args[0] == "measure" && (template < 0 || template > 100L * 1024 * 1024)) return 16;
             RunTrial(args[0]);
             return 0;
         } catch (Exception ex) {
@@ -242,6 +246,28 @@ sealed class RelayMeasure : ServiceBase
             Size(child, depth + 1, ref remaining, ref total, ref storage);
     }
 
+    [DllImport("userenv", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool GetDefaultUserProfileDirectory(System.Text.StringBuilder path, ref int length);
+
+    static long TemplateBytes()
+    {
+        try {
+            int length = 32768;
+            var buffer = new System.Text.StringBuilder(length);
+            Native(GetDefaultUserProfileDirectory(buffer, ref length));
+            string source = buffer.ToString().TrimEnd(Path.DirectorySeparatorChar);
+            string users = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory), "Users");
+            Check(String.Equals(source, Path.Combine(users, "Default"), StringComparison.OrdinalIgnoreCase));
+            foreach (string part in new string[] { users, source })
+                Check((File.GetAttributes(part) & (FileAttributes.Directory | FileAttributes.ReparsePoint))
+                      == FileAttributes.Directory);
+            int remaining = 20000;
+            long total = 0, storage = 0;
+            Size(source, 0, ref remaining, ref total, ref storage);
+            return total;
+        } catch { return -1; }
+    }
+
     static void ProfileBytes(string sid, string tag)
     {
         long total = 0, storage = 0;
@@ -256,11 +282,11 @@ sealed class RelayMeasure : ServiceBase
         Emit("profile_storage_" + tag, storage);
     }
 
-    static bool ReleaseProfile(string sid)
+    static bool ReleaseProfile(string sid, int maxWait)
     {
         // Вызывается только после подтверждения удаления нашей службы и исходного отсутствия профиля.
         var waiting = Stopwatch.StartNew();
-        while (!Unloaded(sid) && waiting.ElapsedMilliseconds < 90000) Thread.Sleep(1000);
+        while (!Unloaded(sid) && waiting.ElapsedMilliseconds < maxWait) Thread.Sleep(1000);
         Emit("unload_wait_ms", waiting.ElapsedMilliseconds);
         Emit("profile_unloaded", Unloaded(sid) ? 1 : 0);
         if (Absent(sid)) return true;
@@ -364,7 +390,7 @@ sealed class RelayMeasure : ServiceBase
                     Emit("removed", gone ? 1 : 0);
                     if (fresh && stopped && gone) {
                         bool cleared = false;
-                        try { cleared = ReleaseProfile(sid); } catch (Exception e) { Emit("profile_exception", e.HResult); }
+                        try { cleared = ReleaseProfile(sid, mode == "measure" ? 90000 : 10000); } catch (Exception e) { Emit("profile_exception", e.HResult); }
                         Emit("profile_clear", cleared ? 1 : 0);
                         ProfileBytes(sid, "after");
                     }

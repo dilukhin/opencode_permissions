@@ -63,7 +63,8 @@ try {
     $result = Invoke-MeasureProgram $exe $Mode
     $code = $result.status
     $report = $result.text
-    $canErase = ($report -match '(?m)^removed=1\r?$' -and $report -match '(?m)^stopped=1\r?$') -or
+    $canErase = ($code -eq 16 -and $report -notmatch 'created=') -or
+        ($report -match '(?m)^removed=1\r?$' -and $report -match '(?m)^stopped=1\r?$') -or
         ($code -eq 15 -and $report -match '(?m)^stage=[12]\r?$' -and $report -notmatch 'created=')
     $step = 5
 } catch {

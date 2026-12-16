@@ -15,8 +15,8 @@ import types
 
 ROOT = Path(__file__).resolve().parent
 PINS = {
-    "RelayMeasure.cs": "f39a027722818e8696c54133f0bfe7dbd21682f67adc77ec8b1933418e2555c5",
-    "controller.ps1": "b586e71e680bbb0d3c85bdfcff894ffbc258380b5462c2cfe68e6e6d1f7bbc07",
+    "RelayMeasure.cs": "4efaea371b6d6a72f76c54473f0ccad0f991009918ab79fd6d395fde15e33db0",
+    "controller.ps1": "b88ab5342e92c50bfeb9bb761a5b51853da90a345c4aeb538073eca6bb45027b",
     "owner_preflight.py": "bb454b8c88abc55df1bbdc025d9b828a9771270749d1b41cf5f9324f6ba3060e",
 }
 
@@ -129,7 +129,7 @@ def launch(mode, tag):
 
 
 def interpret(mode, code, message):
-    fixed = {"created", "stopped", "removed", "clean", "helper_step", "cycles", "total_ms",
+    fixed = {"template_bytes", "created", "stopped", "removed", "clean", "helper_step", "cycles", "total_ms",
              "idle_ms", "idle_cpu_100ns", "resident_bytes", "commit_bytes", "peak_working_set_bytes",
              "profile_bytes_1", "profile_bytes_10", "profile_bytes_after", "payload_bytes",
              "profile_storage_1", "profile_storage_10", "profile_storage_after", "profile_clear"}
@@ -142,17 +142,30 @@ def interpret(mode, code, message):
         k, v = line.split("=")
         require(k not in data and k in fixed | errors | optional)
         data[k] = int(v)
-    clean = all(data.get(k) == 1 for k in ("created", "stopped", "removed", "clean"))
-    clean = clean and data.get("profile_clear") == 1 and data.get("profile_bytes_after") == 0
-    clean = clean and data.get("profile_storage_after") == 0
-    ok = clean and code == 0 and data.keys() - optional == fixed and data["cycles"] == 10 and data["helper_step"] == 5
-    ok = ok and all(data.get(f"{phase}_ms_{i}", -1) >= 0 for i in range(1, 11) for phase in ("start", "stop"))
-    ok = ok and data.get("idle_ms", 0) >= (600000 if mode == "measure" else 3000)
-    ok = ok and data.get("idle_cpu_100ns", -1) >= 0 and data.get("commit_bytes", 0) > 0
+    if mode == "measure" and code == 16 and data.keys() == {"template_bytes", "helper_step", "clean"}:
+        require(data["clean"] == 1 and data["helper_step"] == 5 and not 0 <= data["template_bytes"] <= 100 * 1024**2)
+        return {"result": "not_installed", "mode": mode, "measurements": data,
+                "controller_code": code, "deployment_authorized": False}
+    service_clean = all(data.get(k) == 1 for k in ("created", "stopped", "removed", "clean"))
+    clean = (data.get("profile_clear") == 1 and data.get("profile_bytes_after") == 0
+             and data.get("profile_storage_after") == 0)
+    # Отдельный неприёмочный результат. Его нельзя считать успешной очисткой.
+    held = (data.get("profile_unloaded") == 0 and data.get("profile_clear") == 0
+            and data.get("profile_bytes_after", -1) > 0 and data.get("profile_storage_after", -1) >= 0
+            and not ({"profile_error", "profile_exception", "profile_matched", "profile_api_success"} & data.keys()))
+    ok = code == 0 and data.keys() - optional == fixed and data["cycles"] == 10
+    ok = ok and all(data[f"{phase}_ms_{i}"] >= 0 for i in range(1, 11) for phase in ("start", "stop"))
+    ok = ok and data["idle_ms"] >= (600000 if mode == "measure" else 3000)
+    ok = ok and data["idle_cpu_100ns"] >= 0 and data["commit_bytes"] > 0
     ok = ok and data["total_ms"] >= data["idle_ms"] and data["payload_bytes"] > 0
+    if mode == "measure":
+        ok = ok and 0 <= data["template_bytes"] <= 100 * 1024**2
     if mode == "fault":
-        ok = clean and code == 15 and data.get("stage") == 90
-    return {"result": "completed" if ok else "unverified", "controller_code": code,
+        ok = code == 15 and data.get("stage") == 90
+    state = "unverified"
+    if service_clean and data.get("helper_step") == 5 and ok:
+        state = "completed" if clean else "profile_retained" if held else "unverified"
+    return {"result": state, "controller_code": code,
             "mode": mode, "measurements": data, "deployment_authorized": False}
 
 
@@ -190,6 +203,8 @@ def main():
             except (OSError, ValueError):
                 outcome["owner_stable_at_end"] = False
         print(json.dumps(outcome))
+        if outcome["result"] == "profile_retained":
+            return 3
         return 0 if outcome["result"] == "completed" else 2
     except (ValueError, OSError, AttributeError) as error:
         print(json.dumps({"result": "unverified", "phase": phase, "winerror": getattr(error, "winerror", None)}))
