@@ -1,0 +1,306 @@
+// Измерение только собственной временной службы. Сетевых команд и рабочего исполнителя нет.
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Threading;
+using System.ServiceProcess;
+using System.Security.Principal;
+using System.Security.AccessControl;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32;
+
+sealed class RelayMeasure : ServiceBase
+{
+    static readonly string Image = typeof(RelayMeasure).Assembly.Location;
+    static readonly string Root = Path.GetDirectoryName(Image);
+    static readonly string Label = Path.GetFileName(Root);
+    static readonly string Account = @"NT SERVICE\" + Label;
+    static readonly string Private = Path.Combine(Root, "owner.dat");
+    static SecurityIdentifier Sid() { return (SecurityIdentifier)new NTAccount(Account).Translate(typeof(SecurityIdentifier)); }
+    static void Check(bool valid) { if (!valid) throw new InvalidOperationException(); }
+    static void Native(bool valid) { if (!valid) throw new Win32Exception(Marshal.GetLastWin32Error()); }
+    static void Emit(string key, long val) { Console.WriteLine(key + "=" + val.ToString(System.Globalization.CultureInfo.InvariantCulture)); }
+    static int stage;
+    static int Main(string[] args)
+    {
+        if (!System.Text.RegularExpressions.Regex.IsMatch(Label, @"\ARelayMeasure[0-9a-f]{24}\z") ||
+            !String.Equals(Path.GetDirectoryName(Root), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                           StringComparison.OrdinalIgnoreCase) || !Environment.Is64BitProcess) return 11;
+        if (args.Length == 0) {
+            ServiceBase.Run(new RelayMeasure { ServiceName = Label, AutoLog = false });
+            return 0;
+        }
+        if (args.Length != 1) return 12;
+        if (args[0] == "child") {
+            try { Verify(); return 0; } catch { return 13; }
+        }
+        if (args[0] != "measure" && args[0] != "short" && args[0] != "fault") return 14;
+        try {
+            Check(new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator));
+            Check(Process.GetCurrentProcess().SessionId != 0 || args[0] != "measure");
+            RunTrial(args[0]);
+            return 0;
+        } catch (Exception ex) {
+            Emit("stage", stage);
+            Emit("error", ex is Win32Exception ? ((Win32Exception)ex).NativeErrorCode : ex.HResult);
+            return 15;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Mandatory { public IntPtr Sid; public uint Attributes; }
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool SetTokenInformation(IntPtr token, int kind, ref Mandatory label, int size);
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr info, int size, out int used);
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool OpenProcessToken(IntPtr process, int access, out IntPtr token);
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
+
+    static void Lower()
+    {
+        var medium = new SecurityIdentifier("S-1-16-8192");
+        var data = new byte[medium.BinaryLength];
+        medium.GetBinaryForm(data, 0);
+        IntPtr token;
+        Native(OpenProcessToken(Process.GetCurrentProcess().Handle, 0x80, out token));
+        var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
+        try {
+            var label = new Mandatory { Sid = pin.AddrOfPinnedObject(), Attributes = 0x20 };
+            Native(SetTokenInformation(token, 25, ref label, Marshal.SizeOf(label) + data.Length));
+        } finally { pin.Free(); CloseHandle(token); }
+    }
+
+    static void Verify()
+    {
+        using (var id = WindowsIdentity.GetCurrent()) {
+            Check(id.User.Equals(Sid()) && !id.IsSystem && Process.GetCurrentProcess().SessionId == 0);
+            Check(!new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator));
+            var buffer = Marshal.AllocHGlobal(256);
+            try {
+                int used;
+                Native(GetTokenInformation(id.Token, 25, buffer, 256, out used));
+                Check(new SecurityIdentifier(Marshal.ReadIntPtr(buffer)).Value == "S-1-16-8192");
+                Native(GetTokenInformation(id.Token, 20, buffer, 4, out used));
+                Check(Marshal.ReadInt32(buffer) == 0);
+            } finally { Marshal.FreeHGlobal(buffer); }
+        }
+        Denied(Private, FileAccess.Read);
+        Denied(Private, FileAccess.Write);
+        Denied(Path.Combine(Root, "code.dat"), FileAccess.Write);
+        Check(File.ReadAllText(Path.Combine(Root, "code.dat")) == "noop");
+    }
+
+    static void Denied(string file, FileAccess access)
+    {
+        try { using (File.Open(file, FileMode.Open, access, FileShare.ReadWrite)) { } }
+        catch (UnauthorizedAccessException) { return; }
+        throw new InvalidOperationException();
+    }
+
+    System.Threading.Timer limit;
+    protected override void OnStart(string[] args)
+    {
+        Check(args.Length == 0);
+        Lower();
+        Verify();
+        var start = new ProcessStartInfo(Image, "child") {
+            UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Root
+        };
+        start.EnvironmentVariables.Clear();
+        start.EnvironmentVariables["SystemRoot"] = Path.GetDirectoryName(Environment.SystemDirectory);
+        using (var child = Process.Start(start))
+            Check(child.WaitForExit(10000) && child.ExitCode == 0);
+        // Страховка при потере контроллера. Служба не принимает задания.
+        limit = new System.Threading.Timer(delegate { Stop(); }, null, 720000, Timeout.Infinite);
+    }
+    protected override void OnStop() { if (limit != null) limit.Dispose(); }
+
+    [DllImport("advapi32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr OpenSCManager(string host, string db, int access);
+    [DllImport("advapi32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr CreateService(IntPtr scm, string name, string title, int access, int type, int start,
+        int error, string path, string group, IntPtr tag, string deps, string user, string password);
+    [DllImport("advapi32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern IntPtr OpenService(IntPtr scm, string name, int access);
+    [DllImport("advapi32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool ChangeServiceConfig2(IntPtr svc, int kind, ref IntPtr value);
+    [DllImport("advapi32", SetLastError=true)] static extern bool DeleteService(IntPtr service);
+    [DllImport("advapi32")] static extern bool CloseServiceHandle(IntPtr service);
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool QueryServiceStatusEx(IntPtr svc, int kind, [Out] int[] data, int length, out int used);
+    [DllImport("advapi32", SetLastError=true)]
+    static extern bool ControlService(IntPtr svc, int command, [Out] int[] status);
+    [DllImport("advapi32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool StartService(IntPtr svc, int argc, IntPtr args);
+
+    static int State(IntPtr service, out int pid)
+    {
+        int used;
+        int[] data = new int[9];
+        Native(QueryServiceStatusEx(service, 0, data, 36, out used));
+        pid = data[7];
+        return data[1];
+    }
+    static int AwaitState(IntPtr service, bool stop)
+    {
+        var watch = Stopwatch.StartNew();
+        bool sent = false;
+        while (watch.ElapsedMilliseconds < 25000) {
+            int pid;
+            int state = State(service, out pid);
+            if (state == 1) { Check(stop); return 0; }
+            if (state == 4) {
+                if (!stop) { Check(pid > 0); return pid; }
+                if (!sent) { Native(ControlService(service, 1, new int[7])); sent = true; }
+            }
+            Thread.Sleep(100);
+        }
+        throw new TimeoutException();
+    }
+    static bool Gone(IntPtr manager)
+    {
+        for (int n = 0; n < 100; ++n) {
+            IntPtr service = OpenService(manager, Label, 4);
+            if (service != IntPtr.Zero) { CloseServiceHandle(service); return false; }
+            int error = Marshal.GetLastWin32Error();
+            if (error == 1060) return true;
+            if (error != 1072) return false;
+            Thread.Sleep(100);
+        }
+        return false;
+    }
+
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool K32QueryWorkingSet(IntPtr process, [Out] ulong[] info, int size);
+    static long Resident(Process process)
+    {
+        var data = new ulong[131073];
+        if (!K32QueryWorkingSet(process.Handle, data, data.Length * 8) || data[0] == 0 ||
+            data[0] >= (ulong)data.Length) return -1;
+        long count = 0;
+        for (int i = 1; i <= (int)data[0]; i++) if ((data[i] & 256) == 0) count++;
+        return count == 0 ? -1 : count * Environment.SystemPageSize;
+    }
+
+    static long Size(string path, int depth, ref int remaining)
+    {
+        Check(depth <= 24 && --remaining >= 0);
+        var attrs = File.GetAttributes(path);
+        if ((attrs & FileAttributes.ReparsePoint) != 0) return 0;
+        if ((attrs & FileAttributes.Directory) == 0) return new FileInfo(path).Length;
+        long total = 0;
+        foreach (var child in Directory.EnumerateFileSystemEntries(path))
+            total = checked(total + Size(child, depth + 1, ref remaining));
+        return total;
+    }
+    static long ProfileBytes(string sid)
+    {
+        // Только выделенный каталог этой службы. Иные пути и ошибки означают неизвестный размер.
+        try {
+            string path = Path.Combine(Path.GetDirectoryName(Environment.SystemDirectory), "ServiceProfiles", Label);
+            using (var key = Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid)) {
+                if (key != null) {
+                    var value = key.GetValue("ProfileImagePath") as string;
+                    if (!String.Equals(value, path, StringComparison.OrdinalIgnoreCase)) return -1;
+                }
+            }
+            try { Check((File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0); }
+            catch (DirectoryNotFoundException) { return -1; }
+            catch (FileNotFoundException) { return -1; }
+            int remaining = 20000;
+            return Size(path, 0, ref remaining);
+        } catch { return -1; }
+    }
+
+    static void Measure(IntPtr service, string sid, string mode)
+    {
+        var snapshot = Stopwatch.StartNew();
+        for (int i = 1; i <= 10; ++i) {
+            stage = 20 + i;
+            var watch = Stopwatch.StartNew();
+            Native(StartService(service, 0, IntPtr.Zero));
+            int pid = AwaitState(service, false);
+            long start = watch.ElapsedMilliseconds;
+            using (var proc = Process.GetProcessById(pid)) {
+                Check(String.Equals(proc.MainModule.FileName, Image, StringComparison.OrdinalIgnoreCase));
+                int actual;
+                Check(State(service, out actual) == 4 && actual == pid && !proc.HasExited);
+                if (mode == "fault") { stage = 90; throw new InvalidOperationException(); }
+                Emit("start_ms_" + i, start);
+                if (i == 10) {
+                    Thread.Sleep(1500);
+                    var cpu = proc.TotalProcessorTime;
+                    watch.Restart();
+                    Thread.Sleep(mode == "measure" ? 600000 : 3000);
+                    Emit("idle_ms", watch.ElapsedMilliseconds);
+                    proc.Refresh();
+                    Emit("idle_cpu_100ns", (proc.TotalProcessorTime - cpu).Ticks);
+                    Emit("resident_bytes", Resident(proc));
+                    Emit("commit_bytes", proc.PrivateMemorySize64);
+                    Emit("peak_working_set_bytes", proc.PeakWorkingSet64);
+                    Check(!proc.HasExited && State(service, out actual) == 4 && actual == pid);
+                }
+                watch.Restart();
+                AwaitState(service, true);
+                Check(proc.WaitForExit(15000));
+                Emit("stop_ms_" + i, watch.ElapsedMilliseconds);
+            }
+            if (i == 1 || i == 10) Emit("profile_bytes_" + i, ProfileBytes(sid));
+        }
+        Check(File.ReadAllText(Private) == "fixture");
+        Emit("cycles", 10);
+        Emit("total_ms", snapshot.ElapsedMilliseconds);
+    }
+
+    static void RunTrial(string mode)
+    {
+        stage = 1;
+        var manager = OpenSCManager(null, null, 3);
+        Native(manager != IntPtr.Zero);
+        try {
+            // Отдельная запись без автозапуска. Дескриптор остаётся у нас до удаления.
+            stage = 2;
+            IntPtr svc = CreateService(manager, Label, Label, 0x10036, 16, 3, 1,
+                "\"" + Image + "\"", null, IntPtr.Zero, null, Account, null);
+            Native(svc != IntPtr.Zero);
+            string sid = null;
+            bool stopped = false, deleted = false;
+            try {
+                Emit("created", 1);
+                stage = 3;
+                sid = Sid().Value;
+                var rights = Marshal.StringToHGlobalUni("SeChangeNotifyPrivilege\0\0");
+                try { Native(ChangeServiceConfig2(svc, 6, ref rights)); }
+                finally { Marshal.FreeHGlobal(rights); }
+                stage = 4;
+                var access = new FileSystemAccessRule(Sid(), FileSystemRights.ReadAndExecute, AccessControlType.Allow);
+                var dir = Directory.GetAccessControl(Root);
+                dir.AddAccessRule(access);
+                Directory.SetAccessControl(Root, dir);
+                File.WriteAllText(Private, "fixture");
+                File.WriteAllText(Path.Combine(Root, "code.dat"), "noop");
+                foreach (string file in new string[] { Image, Path.Combine(Root, "code.dat") }) {
+                    var acl = File.GetAccessControl(file);
+                    acl.AddAccessRule(access);
+                    File.SetAccessControl(file, acl);
+                }
+                Emit("payload_bytes", new FileInfo(Image).Length + new FileInfo(Private).Length + 4);
+                Measure(svc, sid, mode);
+            } finally {
+                try { AwaitState(svc, true); stopped = true; }
+                finally {
+                    try { deleted = DeleteService(svc); }
+                    finally { CloseServiceHandle(svc); }
+                    bool gone = deleted && Gone(manager);
+                    Emit("stopped", stopped ? 1 : 0);
+                    Emit("removed", gone ? 1 : 0);
+                    if (sid != null) Emit("profile_bytes_after", ProfileBytes(sid));
+                    Check(stopped && gone);
+                }
+            }
+        } finally { CloseServiceHandle(manager); }
+    }
+}
