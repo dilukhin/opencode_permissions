@@ -74,30 +74,31 @@ jobs:
         with:
           persist-credentials: false
       - name: Проверить удаление только нового выгруженного профиля и запрет повтора
+        # Windows PowerShell 5.1 читает временный файл без BOM в системной кодировке. В блоке только ASCII.
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Требуется одноразовая машина' }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'deferred_runner_required' }
           $tag = 'RelayMeasure' + [Guid]::NewGuid().ToString('N').Substring(0,24)
           $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $tag
-          if (Test-Path -LiteralPath $base) { throw 'Каталог занят' }
+          if (Test-Path -LiteralPath $base) { throw 'deferred_directory_exists' }
           $acl = [Security.AccessControl.DirectorySecurity]::new()
           $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
           $dir = [IO.Directory]::CreateDirectory($base, $acl)
-          if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Перенаправление' }
+          if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'deferred_reparse_point' }
           $exe = Join-Path $base 'Fixture.exe'
           $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
           & $csc /nologo /noconfig /platform:x64 /define:DISPOSABLE_PROFILE /main:DeferredFixture /reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll "/out:$exe" .\tests\windows_probe\RelayMeasure.cs .\tests\windows_probe\DeferredFixture.cs
-          if ($LASTEXITCODE -ne 0) { throw 'Ошибка компиляции' }
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_build_failed' }
           & $exe prepare
-          if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать контрольный профиль' }
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_prepare_failed' }
           & $exe resume
-          if ($LASTEXITCODE -ne 0) { throw 'Очистка не подтверждена' }
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_resume_failed' }
           & $exe resume
           $replay = $LASTEXITCODE
-          if ($replay -ne 23) { throw 'Пропущен повтор' }
+          if ($replay -ne 23) { throw 'deferred_replay_accepted' }
           & $exe verify
-          if ($LASTEXITCODE -ne 0) { throw 'Не подтверждено отсутствие профиля' }
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_absence_unverified' }
           [IO.File]::Delete((Join-Path $base 'spent.dat'))
           [IO.File]::Delete($exe)
           [IO.Directory]::Delete($base, $false)
