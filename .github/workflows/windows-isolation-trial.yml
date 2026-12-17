@@ -104,6 +104,60 @@ jobs:
           [IO.Directory]::Delete($base, $false)
           Write-Output 'replay_refused=1'
 
+  cycle-finish:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Проверить второй этап с моделью предыдущей загрузки и выгруженным профилем
+        # Windows PowerShell 5.1 читает временный файл без BOM в системной кодировке. В блоке только ASCII.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'deferred_runner_required' }
+          $tag = 'RelayMeasure' + [Guid]::NewGuid().ToString('N').Substring(0,24)
+          $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $tag
+          if (Test-Path -LiteralPath $base) { throw 'deferred_directory_exists' }
+          $acl = [Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+          $dir = [IO.Directory]::CreateDirectory($base, $acl)
+          if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'deferred_reparse_point' }
+          $exe = Join-Path $base 'Fixture.exe'
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          & $csc /nologo /noconfig /platform:x64 "/define:DISPOSABLE_PROFILE,RELAY_CYCLE" /main:CiCycle /reference:System.Management.dll /reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll "/out:$exe" .\tests\windows_probe\RelayMeasure.cs .\tests\windows_probe\DeferredFixture.cs .\tests\windows_probe\lifecycle\Cycle.cs .\tests\windows_probe\lifecycle\CiCycle.cs
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_build_failed' }
+          & $exe seal
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_prepare_failed' }
+          & $exe finish
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_resume_failed' }
+          & $exe finish
+          $replay = $LASTEXITCODE
+          if ($replay -ne 15) { throw 'deferred_replay_accepted' }
+          & $exe verify
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_absence_unverified' }
+          [IO.File]::Delete((Join-Path $base 'profile.dat'))
+          [IO.File]::Delete((Join-Path $base 'users.flag'))
+          [IO.File]::Delete($exe)
+          [IO.Directory]::Delete($base, $false)
+          Write-Output 'replay_refused=1'
+
+  cycle-begin:
+    runs-on: windows-2022
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Проверить комплект, запуск и отказ до перезагрузки
+        shell: pwsh
+        run: |
+          python -I -B -S tests/windows_probe/lifecycle/ci.py
+
   measure:
     runs-on: windows-2022
     timeout-minutes: 8

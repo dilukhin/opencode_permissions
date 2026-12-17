@@ -14,7 +14,11 @@ sealed partial class RelayMeasure : ServiceBase
 {
     static readonly string Image = typeof(RelayMeasure).Assembly.Location;
     static readonly string Root = Path.GetDirectoryName(Image);
+#if RELAY_CYCLE
+    static string Label = Path.GetFileName(Root);
+#else
     static readonly string Label = Path.GetFileName(Root);
+#endif
     static readonly string Account = @"NT SERVICE\" + Label;
     static readonly string Private = Path.Combine(Root, "owner.dat");
     static SecurityIdentifier Sid() { return (SecurityIdentifier)new NTAccount(Account).Translate(typeof(SecurityIdentifier)); }
@@ -199,7 +203,11 @@ sealed partial class RelayMeasure : ServiceBase
     static string Profile = Path.Combine(Parent, Label);
 #else
     static readonly string Parent = Path.Combine(Path.GetDirectoryName(Environment.SystemDirectory), "ServiceProfiles");
+#if RELAY_CYCLE
+    static string Profile = Path.Combine(Parent, Label);
+#else
     static readonly string Profile = Path.Combine(Parent, Label);
+#endif
 #endif
     static string Reg(string sid) { return @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid; }
 
@@ -406,7 +414,8 @@ sealed partial class RelayMeasure : ServiceBase
     static void Measure(IntPtr service, string sid, string mode)
     {
         var snapshot = Stopwatch.StartNew();
-        for (int i = 1; i <= 10; ++i) {
+        int cycles = mode == "cycle" ? 1 : 10;
+        for (int i = 1; i <= cycles; ++i) {
             stage = 20 + i;
             var watch = Stopwatch.StartNew();
             Native(StartService(service, 0, IntPtr.Zero));
@@ -441,7 +450,7 @@ sealed partial class RelayMeasure : ServiceBase
             if (i == 1 || i == 10) ProfileBytes(sid, i.ToString(System.Globalization.CultureInfo.InvariantCulture));
         }
         Check(File.ReadAllText(Private) == "fixture");
-        Emit("cycles", 10);
+        Emit("cycles", cycles);
         Emit("total_ms", snapshot.ElapsedMilliseconds);
     }
 
@@ -489,7 +498,7 @@ sealed partial class RelayMeasure : ServiceBase
                     bool gone = deleted && Gone(manager);
                     Emit("stopped", stopped ? 1 : 0);
                     Emit("removed", gone ? 1 : 0);
-                    if (fresh && stopped && gone) {
+                    if (fresh && stopped && gone && mode != "cycle") {
                         bool cleared = false;
                         try { cleared = ReleaseProfile(manager, sid, mode == "measure" ? 90000 : 10000); } catch (Exception e) { Emit("profile_exception", e.HResult); }
                         Emit("profile_clear", cleared ? 1 : 0);
