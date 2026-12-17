@@ -66,6 +66,43 @@ jobs:
       - name: Проверить идентичность в одноразовой Windows
         run: python tests/yc59_windows/isolation_trial.py ${{ matrix.trial }}
 
+  deferred:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Проверить удаление только нового выгруженного профиля и запрет повтора
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Требуется одноразовая машина' }
+          $tag = 'RelayMeasure' + [Guid]::NewGuid().ToString('N').Substring(0,24)
+          $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $tag
+          if (Test-Path -LiteralPath $base) { throw 'Каталог занят' }
+          $acl = [Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+          $dir = [IO.Directory]::CreateDirectory($base, $acl)
+          if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Перенаправление' }
+          $exe = Join-Path $base 'Fixture.exe'
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          & $csc /nologo /noconfig /platform:x64 /define:DISPOSABLE_PROFILE /main:DeferredFixture /reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll "/out:$exe" .\tests\windows_probe\RelayMeasure.cs .\tests\windows_probe\DeferredFixture.cs
+          if ($LASTEXITCODE -ne 0) { throw 'Ошибка компиляции' }
+          & $exe prepare
+          if ($LASTEXITCODE -ne 0) { throw 'Не удалось создать контрольный профиль' }
+          & $exe resume
+          if ($LASTEXITCODE -ne 0) { throw 'Очистка не подтверждена' }
+          & $exe resume
+          $replay = $LASTEXITCODE
+          if ($replay -ne 23) { throw 'Пропущен повтор' }
+          & $exe verify
+          if ($LASTEXITCODE -ne 0) { throw 'Не подтверждено отсутствие профиля' }
+          [IO.File]::Delete((Join-Path $base 'spent.dat'))
+          [IO.File]::Delete($exe)
+          [IO.Directory]::Delete($base, $false)
+          Write-Output 'replay_refused=1'
+
   measure:
     runs-on: windows-2022
     timeout-minutes: 8

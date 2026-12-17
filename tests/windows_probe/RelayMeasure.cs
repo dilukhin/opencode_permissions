@@ -10,7 +10,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
-sealed class RelayMeasure : ServiceBase
+sealed partial class RelayMeasure : ServiceBase
 {
     static readonly string Image = typeof(RelayMeasure).Assembly.Location;
     static readonly string Root = Path.GetDirectoryName(Image);
@@ -194,8 +194,13 @@ sealed class RelayMeasure : ServiceBase
         return count == 0 ? -1 : count * Environment.SystemPageSize;
     }
 
+#if DISPOSABLE_PROFILE
+    static string Parent = Path.Combine(Path.GetDirectoryName(Environment.SystemDirectory), "ServiceProfiles");
+    static string Profile = Path.Combine(Parent, Label);
+#else
     static readonly string Parent = Path.Combine(Path.GetDirectoryName(Environment.SystemDirectory), "ServiceProfiles");
     static readonly string Profile = Path.Combine(Parent, Label);
+#endif
     static string Reg(string sid) { return @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\" + sid; }
 
     [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]

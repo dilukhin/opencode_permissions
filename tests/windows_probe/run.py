@@ -16,7 +16,7 @@ import types
 ROOT = Path(__file__).resolve().parent
 PINS = {
     "check_residue.py": "9a68cd893cf50aa88da7829cdb985dbf5d6ebca8e1e85fd081e2e423178d84fb",
-    "RelayMeasure.cs": "80885560922397ca71cf6b1f66d47851d110773511123199ae499f61ba148781",
+    "RelayMeasure.cs": "c91ea25cedbff923a14c9826f7aa1e444cad9303b59d901087cecc7ca307821d",
     "controller.ps1": "3f8ba28210e347dbb7073ec5f05b36c9d8853847455d09ec4b0e0356d2933c7c",
     "owner_preflight.py": "bb454b8c88abc55df1bbdc025d9b828a9771270749d1b41cf5f9324f6ba3060e",
 }
