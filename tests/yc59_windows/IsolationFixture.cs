@@ -197,10 +197,13 @@ sealed class IsolationFixture : ServiceBase
         for (int i = 0; i < 80; ++i)
         {
             string status = Exchange("status", false);
-            if (status == "consumed")
+            if (status == "consumed" || status == "active" || status == "rejected")
             {
-                if (Exchange("propose", false) == "refused")
-                    File.WriteAllText(Path.Combine(Root, "work", "exchanged.txt"), "ok");
+                // Проверяем повторное чтение через новый канал. Второй заявки быть не должно.
+                if (Exchange("propose", false) != "refused" || Exchange("status", true) != status ||
+                    Exchange("status", false) != status) return;
+                if (Exchange("seen-" + status, false) == "noted")
+                    File.WriteAllText(Path.Combine(Root, "work", "exchange_done.txt"), "ok");
                 return;
             }
             if (status != "pending") return;

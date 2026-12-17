@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
 def request(port, action, token=None):
@@ -22,6 +23,45 @@ def request(port, action, token=None):
             if len(payload) > 16384:
                 raise RuntimeError("Превышен размер служебного ответа")
             return json.loads(payload)
+
+
+class FixtureStatus:
+    """Только состояние одного тестового процесса. Внешних аргументов у чтения нет."""
+
+    def __init__(self, path, process, data):
+        self.target = str(uuid.uuid4())
+        self._child = process
+        self._path = path
+        self._original = path.stat()
+        self._wire = path.read_bytes()
+        if (json.loads(self._wire) != data or data["pid"] != process.pid
+                or type(data["daemon_port"]) is not int or not 1 <= data["daemon_port"] <= 65535
+                or type(data["auth_token"]) is not str or not data["auth_token"] or not self.live()):
+            raise RuntimeError("Нельзя связать контрольную сессию с процессом")
+        self._port, self._token = data["daemon_port"], data["auth_token"]
+        self.attempts = 0
+
+    def live(self):
+        try:
+            if self._child.poll() is not None or self._path.is_symlink():
+                return False
+            stat = self._path.stat()
+            return (os.path.samestat(stat, self._original) and stat.st_size == len(self._wire)
+                    and stat.st_mtime_ns == self._original.st_mtime_ns
+                    and self._path.read_bytes() == self._wire and self._child.poll() is None)
+        except OSError:
+            return False
+
+    def read_once(self):
+        # Вызывается под блокировкой Trial после необратимого расходования согласия.
+        if self.attempts or not self.live():
+            return False
+        self.attempts = 1
+        response = request(self._port, "status", self._token)
+        return (type(response) is dict and response.get("daemon_status") == "active"
+                and response.get("ok") is True and response.get("name") == "ci-session"
+                and response.get("sudo_enabled") is False and "protocol_error" not in response
+                and self.live())
 
 
 @contextmanager
@@ -57,7 +97,7 @@ def isolated_daemon(root, account, acl, run):
                 target = root / "neighbor.json"
                 target.write_text(json.dumps([str(path), port]), encoding="ascii")
                 run(acl, target, "/grant", account + ":R")
-                yield
+                yield FixtureStatus(path, child, data)
                 if (child.poll() is not None or json.loads(path.read_bytes()) != data
                         or request(port, "status", data["auth_token"]).get("daemon_status") != "active"):
                     raise RuntimeError("Состояние личной сессии изменилось")

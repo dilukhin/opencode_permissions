@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        trial: [service, container, local, console]
+        trial: [service, container, local, console, console-reject]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -39,7 +39,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Получить проверяемый код обёртки
-        if: matrix.trial == 'console'
+        if: matrix.trial == 'console' || matrix.trial == 'console-reject'
         uses: actions/checkout@v6
         with:
           repository: dilukhin/agent-toolchain
@@ -47,7 +47,7 @@ jobs:
           path: downstream
           persist-credentials: false
       - name: Получить тестовый daemon без подключения по SSH
-        if: matrix.trial == 'console'
+        if: matrix.trial == 'console' || matrix.trial == 'console-reject'
         uses: actions/checkout@v6
         with:
           repository: dilukhin/ssh_relay
@@ -55,7 +55,7 @@ jobs:
           path: relay
           persist-credentials: false
       - name: Сверить архив OpenCode 2.4.6
-        if: matrix.trial == 'console'
+        if: matrix.trial == 'console' || matrix.trial == 'console-reject'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'

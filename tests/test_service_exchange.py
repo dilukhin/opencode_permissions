@@ -62,3 +62,108 @@ class ExchangeTests(unittest.TestCase):
         self.assertEqual(self.send({**data, "decision": "reject"}), b"rejected")
         self.assertEqual(self.send(data), b"refused")
         self.assertEqual(self.x.consumed, 0)
+
+
+class StatusTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from unittest.mock import Mock, patch
+        import relay_neighbor
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.owner = boundary.Principal("S-1-5-21-1", 2)
+        self.agent = boundary.Principal("S-1-5-80-2", 0)
+        self.child = Mock(pid=55)
+        self.child.poll.return_value = None
+        self.path = Path(tmp.name) / "fixture.json"
+        data = {"pid": 55, "auth_token": "private-fixture", "daemon_port": 50123}
+        self.path.write_text(json.dumps(data))
+        self.relay = relay_neighbor.FixtureStatus(self.path, self.child, data)
+        patcher = patch.object(relay_neighbor, "request", return_value={
+            "ok": True, "name": "ci-session", "daemon_status": "active", "sudo_enabled": False,
+            "private": "do-not-release"})
+        self.call = patcher.start()
+        self.addCleanup(patcher.stop)
+        self.trial = Trial(self.owner, self.agent, 11, 12, lambda: True, relay=self.relay)
+        self.assertEqual(self.agent_call(b"propose"), b"pending")
+
+    def agent_call(self, data):
+        return self.trial.exchange("agent", self.agent, 11, data)
+
+    def decide(self, decision="approve", **updates):
+        data = dict(self.trial.bound, action="decide", decision=decision)
+        data.update(updates)
+        return self.trial.exchange("decision", self.owner, 12, json.dumps(data).encode())
+
+    def test_exact_status_once(self):
+        op = self.trial.canonical("fixture_status")
+        for value in (b"private-fixture", b"50123", b"fixture.json"):
+            self.assertNotIn(value, op)
+        for word in (b"approve", b"exec", b"consume", b"stop", b"status other", b"seen-active"):
+            self.assertEqual(self.agent_call(word), b"refused")
+        self.assertEqual(self.decide(port=50123), b"refused")
+        self.assertEqual(self.agent_call(b"status"), b"pending")
+        self.call.assert_not_called()
+        self.assertEqual(self.decide(), b"consumed")
+        self.assertEqual(self.decide(), b"refused")
+        self.assertEqual(self.agent_call(b"seen-active"), b"refused")
+        for _ in range(3):
+            self.assertEqual(self.agent_call(b"status"), b"active")
+        self.assertEqual(self.agent_call(b"seen-rejected"), b"refused")
+        self.assertEqual(self.agent_call(b"seen-active"), b"noted")
+        self.assertEqual(self.agent_call(b"seen-active"), b"refused")
+        self.assertFalse(self.relay.read_once())
+        self.call.assert_called_once_with(50123, "status", "private-fixture")
+
+    def test_no_read_on_rejection(self):
+        self.assertEqual(self.decide("reject"), b"rejected")
+        self.assertEqual(self.decide(), b"refused")
+        self.assertEqual(self.agent_call(b"status"), b"rejected")
+        self.call.assert_not_called()
+
+    def test_target_changed(self):
+        self.relay.target = "other"
+        self.assertEqual(self.decide(), b"refused")
+        self.call.assert_not_called()
+
+    def test_session_replaced(self):
+        temp = self.path.with_suffix(".tmp")
+        temp.write_bytes(self.path.read_bytes())
+        temp.replace(self.path)
+        self.assertEqual(self.decide(), b"refused")
+        self.call.assert_not_called()
+
+    def test_process_exited(self):
+        self.child.poll.return_value = 0
+        self.assertEqual(self.decide(), b"refused")
+        self.call.assert_not_called()
+
+    def test_failure_after_consume_never_retries(self):
+        self.call.side_effect = TimeoutError("do-not-release")
+        self.assertEqual(self.decide(), b"consumed")
+        self.assertEqual(self.agent_call(b"status"), b"unknown")
+        self.assertEqual(self.decide(), b"refused")
+        self.assertEqual(self.agent_call(b"propose"), b"refused")
+        self.call.assert_called_once()
+
+    def test_unexpected_reply(self):
+        self.call.return_value["name"] = "other"
+        self.assertEqual(self.decide(), b"consumed")
+        self.assertEqual(self.agent_call(b"status"), b"unknown")
+
+    def test_changed_during_call(self):
+        def replace(*args):
+            self.path.write_bytes(b"{}")
+            return {"ok": True, "daemon_status": "active", "name": "ci-session", "sudo_enabled": False}
+        self.call.side_effect = replace
+        self.assertEqual(self.decide(), b"consumed")
+        self.assertEqual(self.agent_call(b"status"), b"unknown")
+        self.call.assert_called_once()
+
+    def test_concurrent_answers(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            outcomes = list(executor.map(lambda _: self.decide(), range(8)))
+        self.assertEqual(outcomes.count(b"consumed"), 1)
+        self.assertEqual(outcomes.count(b"refused"), 7)
+        self.call.assert_called_once()

@@ -1,4 +1,4 @@
-"""Изолированное испытание двух каналов. Только фиктивная операция без исполнителя."""
+"""Изолированное испытание двух каналов. Только noop и status одноразового имитатора relay."""
 import ctypes as C
 from ctypes import wintypes as W
 import json
@@ -18,8 +18,8 @@ from runtime.approval_owner import ledger
 
 
 class Trial:
-    """Доверенные факты передаёт сервер. Из канала агента принимаются только две строки."""
-    def __init__(self, owner, agent, service_pid, owner_pid, live, *, clock=time.monotonic):
+    """Доверенные факты передаёт сервер. Из канала агента принимаются только фиксированные сообщения."""
+    def __init__(self, owner, agent, service_pid, owner_pid, live, *, clock=time.monotonic, relay=None):
         boundary.validate(owner)
         boundary.validate(agent)
         if (owner.sid == agent.sid or owner.session_id == 0 or agent.session_id != 0
@@ -29,7 +29,14 @@ class Trial:
         self.owner, self.agent, self.live = owner, agent, live
         self.service_pid, self.owner_pid = service_pid, owner_pid
         self.host = str(uuid.uuid4())
-        self.book = ledger.Ledger(owner.sid, [agent.sid], "noop/v1", self.host, ttl=10,
+        self.relay = relay
+        self.target = None if relay is None else relay.target
+        self.policy = "noop/v1" if relay is None else "fixture-status/v1"
+        self.operation = "noop" if relay is None else "fixture_status"
+        self.delivered = threading.Event()
+        self.result = None
+        self.result_reads = 0
+        self.book = ledger.Ledger(owner.sid, [agent.sid], self.policy, self.host, ttl=10,
                                   canonicalizer=self.canonical, consume_check=self.check, clock=clock)
         self.lock = threading.Lock()
         self.pending = threading.Event()
@@ -37,14 +44,16 @@ class Trial:
         self.consumed = 0
 
     def canonical(self, operation):
-        if operation != "noop":
+        if operation != self.operation:
             raise ledger.Refusal("UNKNOWN_OPERATION")
-        return json.dumps(dict(action="noop", policy_revision="noop/v1", execution_host_id=self.host,
+        return json.dumps(dict(action=self.operation, policy_revision=self.policy, execution_host_id=self.host,
+                               target=self.target,
                                service_pid=self.service_pid, owner_session=self.owner.session_id),
                           sort_keys=True).encode("ascii")
 
     def check(self, raw):
-        if raw != self.canonical("noop") or not self.live():
+        if (raw != self.canonical(self.operation) or not self.live()
+                or (self.relay is not None and (self.relay.target != self.target or not self.relay.live()))):
             raise ledger.Refusal("CONTEXT_CHANGED")
 
     def exchange(self, channel, principal, pid, raw):
@@ -56,13 +65,21 @@ class Trial:
                 if channel == "agent" and principal == self.agent and pid == self.service_pid:
                     if raw == b"propose" and self.bound is None:
                         entry = self.book.handle("agent", principal.sid,
-                                                 dict(action="propose", operation="noop"))
+                                                 dict(action="propose", operation=self.operation))
                         self.bound = {k: entry[k] for k in ("request_id", "operation_sha256")}
                         self.pending.set()
                         return b"pending"
                     if raw == b"status" and self.bound:
                         state = self.book.handle("agent", principal.sid, dict(action="inspect", **self.bound))
+                        if state["state"] in ("consumed", "rejected"):
+                            self.result_reads += 1
+                        if state["state"] == "consumed":
+                            return self.result or b"unknown"
                         return state["state"].encode("ascii")
+                    if (self.result is not None and self.result_reads >= 3 and raw == b"seen-" + self.result
+                            and not self.delivered.is_set()):
+                        self.delivered.set()
+                        return b"noted"
                 elif channel == "decision" and principal == self.owner and pid == self.owner_pid and self.bound:
                     request = ledger.strict_json(raw)
                     ledger.keys(request, ("request_id", "operation_sha256", "action", "decision"))
@@ -70,16 +87,25 @@ class Trial:
                         return b"refused"
                     entry = self.book.handle("decision", principal.sid, request)
                     if entry["state"] == "approved":
-                        # Потребляет доверенная сторона. В этой проверке нет команды для исполнения.
                         entry = self.book.handle("agent", self.agent.sid, dict(action="consume", **self.bound))
                         self.consumed += 1
+                        self.result = b"consumed" if self.relay is None else b"unknown"
+                        if self.relay is not None:
+                            # Потеря ответа не восстанавливает право. Наружу передаётся только итог.
+                            try:
+                                if self.relay.read_once() is True and self.live():
+                                    self.result = b"active"
+                            except Exception:
+                                self.result = b"unknown"
+                    elif entry["state"] == "rejected":
+                        self.result = b"rejected"
                     return entry["state"].encode("ascii")
             except ledger.Refusal:
                 return b"refused"
             return b"refused"
 
 
-def exercise(name, image, sid, state, control):
+def exercise(name, image, sid, state, control, *, relay=None, reject=False):
     """Проверка одноразовой службы, принадлежащей данному запуску CI."""
     from isolation_trial import hosted
     hosted()
@@ -114,7 +140,7 @@ def exercise(name, image, sid, state, control):
             return (k.wait(process, 0) == 258 and owner.session_id == console()
                     and state(4, immediate=True) == pid and snapshot() == initial)
 
-        trial = Trial(owner, agent, pid, os.getpid(), live)
+        trial = Trial(owner, agent, pid, os.getpid(), live, relay=relay)
         def handle(channel, principal, raw):
             # Для каждого канала есть ровно один экземпляр. Клиент проверяется после чтения.
             client = W.ULONG()
@@ -127,24 +153,33 @@ def exercise(name, image, sid, state, control):
             if not trial.pending.wait(12):
                 raise RuntimeError("Нет предложения", transport.last_refusal, transport.failed.is_set())
             view = trial.book.handle("decision", owner.sid, dict(action="inspect", **trial.bound))
-            if view["operation"] != json.loads(trial.canonical("noop")):
+            if view["operation"] != json.loads(trial.canonical(trial.operation)):
                 raise RuntimeError("Подменена операция")
-            request = json.dumps(dict(action="decide", decision="approve", **trial.bound)).encode("ascii")
-            for expected in (b"consumed", b"refused"):
+            expected_result = b"rejected" if reject else (b"active" if relay is not None else b"consumed")
+            choice = "reject" if reject else "approve"
+            response = b"rejected" if reject else b"consumed"
+            for decision, expected in ((choice, response), ("approve", b"refused")):
+                request = json.dumps(dict(action="decide", decision=decision, **trial.bound)).encode("ascii")
                 answer = pipes.call(transport.addresses["decision"], request, expected_owner=owner,
                                     expected_pid=os.getpid())
                 if answer != expected:
                     raise RuntimeError("Неверный результат подтверждения")
-            deadline = time.monotonic() + 10
-            done = image.parent / "work/exchanged.txt"
-            while not done.exists() and time.monotonic() < deadline:
+            if (not trial.delivered.wait(10) or trial.result != expected_result
+                    or trial.consumed != int(not reject) or transport.failed.is_set() or not live()
+                    or (relay is not None and (relay.attempts != int(not reject) or not relay.live()))):
+                raise RuntimeError("Не подтверждён результат однократного обращения", transport.last_refusal)
+            # Только синхронизация завершения записи в канал, не источник полномочий.
+            marker = image.parent / "work/exchange_done.txt"
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and (not marker.exists() or marker.stat().st_size == 0):
                 time.sleep(0.05)
-            if (not done.is_file() or done.read_bytes() != b"ok" or trial.consumed != 1
-                    or transport.failed.is_set() or not live()):
-                raise RuntimeError("Не подтверждена однократность", transport.last_refusal)
+            if not marker.is_file() or marker.stat().st_size != 2 or not live():
+                raise RuntimeError("Обмен не завершён")
         trial.book.close()
         return dict(automatic_fixture=True, owner_console=True, same_sid_child_refused=True,
-                    human_confirmation=False, desktop_refusal=initial.refusal(),
-                    consumed=trial.consumed, real_execution=False)
+                    human_confirmation=False, desktop_refusal=initial.refusal(), consumed=trial.consumed,
+                    fixture_result=trial.result.decode("ascii"), result_seen=True, result_reads=trial.result_reads,
+                    authorized_status_calls=relay.attempts if relay is not None else 0,
+                    real_execution=False)
     finally:
         k.close(process)

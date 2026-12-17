@@ -69,7 +69,7 @@ def prepare_console(root, account, acl, run):
         run(acl, path, "/grant", account + ":RX")
 
 
-def service_trial(*, console=False):
+def service_trial(*, console=False, reject=False):
     hosted()
     system = Path(os.environ["SystemRoot"])
     sc = system / "System32/sc.exe"
@@ -162,11 +162,12 @@ def service_trial(*, console=False):
                 with observe(image, state, resources) if options else nullcontext():
                     if options:
                         from service_exchange import exercise
-                        exchange = exercise(name, image, server.agent_sid, state,
-                                            lambda code: run(sc, "control", name, str(code)))
+                        def control(code):
+                            run(sc, "control", name, str(code))
+
                         if console:
                             from relay_neighbor import isolated_daemon
-                            with isolated_daemon(root, account, acl, run):
+                            with isolated_daemon(root, account, acl, run) as relay:
                                 run(sc, "control", name, "129")
                                 marker = root / "work/console.txt"
                                 until = time.monotonic() + 55
@@ -177,6 +178,10 @@ def service_trial(*, console=False):
                                 value = marker.read_bytes()[:12]
                                 if value != b"0":
                                     raise RuntimeError("Код проверки терминала", int(value) if value.isdigit() else -1)
+                                exchange = exercise(name, image, server.agent_sid, state, control,
+                                                    relay=relay, reject=reject)
+                        else:
+                            exchange = exercise(name, image, server.agent_sid, state, control)
                     run(sc, "stop", name)
                     state(1)
                 if options and console and resources["processes"] < 6:
@@ -356,5 +361,6 @@ if __name__ == "__main__":
     import sys
     hosted()
     trial = {"service": service_trial, "container": container_trial,
-             "local": local_account_trial, "console": lambda: service_trial(console=True)}[sys.argv[1]]
+             "local": local_account_trial, "console": lambda: service_trial(console=True),
+             "console-reject": lambda: service_trial(console=True, reject=True)}[sys.argv[1]]
     print(json.dumps({"observation": trial(), "deployment_authorized": False}))
