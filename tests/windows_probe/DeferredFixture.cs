@@ -73,7 +73,8 @@ sealed partial class RelayMeasure
             catch (FileNotFoundException) {}
             catch (DirectoryNotFoundException) {}
             stage = 3;
-            var path = new StringBuilder(32768);
+            // CreateProfile отклоняет буфер больше MAX_PATH на Windows Server 2022.
+            var path = new StringBuilder(260);
             int hr = CreateProfile(sid, Label, path, (uint)path.Capacity);
             if (hr != 0) { Emit("create_hr", hr); throw new InvalidOperationException(); }
             stage = 4;
