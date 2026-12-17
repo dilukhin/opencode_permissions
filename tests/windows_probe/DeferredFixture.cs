@@ -85,9 +85,24 @@ sealed partial class RelayMeasure
             Check(!Gone(manager));
             Emit("created_unloaded", 1);
         } finally {
-            bool deleted = DeleteService(service);
-            CloseServiceHandle(service);
-            Check(deleted && Gone(manager));
+            // Удаление запрашиваем один раз. Внешний дескриптор может задержать исчезновение записи.
+            stage = 41;
+            try { Native(DeleteService(service)); }
+            finally { CloseServiceHandle(service); }
+            stage = 42;
+            for (int i = 0; i < 150; ++i) {
+                var current = OpenService(manager, Label, 4);
+                if (current != IntPtr.Zero) CloseServiceHandle(current);
+                else {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 1060) break;
+                    if (error != 1072) throw new System.ComponentModel.Win32Exception(error);
+                }
+                Thread.Sleep(100);
+            }
+            stage = 43;
+            Check(Gone(manager));
+            Emit("fixture_service_removed", 1);
         }
     }
 
