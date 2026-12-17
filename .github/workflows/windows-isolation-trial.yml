@@ -83,13 +83,38 @@ jobs:
           & $csc /nologo /noconfig /platform:x64 /reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll "/out:$env:RUNNER_TEMP\MeasureBuild.exe" .\tests\windows_probe\RelayMeasure.cs
           if ($LASTEXITCODE -ne 0) { throw 'Ошибка компиляции' }
           $retained = $false
+          $probe = Join-Path $env:GITHUB_WORKSPACE 'tests/windows_probe/check_residue.py'
+          $measure = Join-Path $env:GITHUB_WORKSPACE 'tests/windows_probe/run.py'
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          function Read-ProbeReport {
+            $lines = python -I -B -S $probe
+            if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать состояние профиля' }
+            return ($lines | ConvertFrom-Json).result
+          }
+          if ((Read-ProbeReport) -ne 'no_match') { throw 'Обнаружены следы до проверки' }
           foreach ($case in @('fault', 'short')) {
-            python -I -B -S tests/windows_probe/run.py --ci $case
-            if ($LASTEXITCODE -eq 3) {
+            $old = @(Get-ChildItem -Filter 'relay_measure_*.json' -File).Name
+            $lines = python -I -B -S $measure --ci $case
+            $status = $LASTEXITCODE
+            Write-Output $lines
+            $new = @(Get-ChildItem -Filter 'relay_measure_*.json' -File | Where-Object { $_.Name -notin $old })
+            if ($new.Count -ne 1) { throw 'Нет отдельного файла отчёта' }
+            $data = Get-Content -LiteralPath $new[0].FullName -Raw | ConvertFrom-Json
+            if ($data.exit_code -ne $status -or $data.result -ne ($lines | ConvertFrom-Json).result) {
+              throw 'Файл не совпадает с результатом контроллера'
+            }
+            if ($status -eq 3) {
               $retained = $true
               Write-Warning "Служба удалена, профиль остался загруженным. Приёмка по диску не пройдена."
-            } elseif ($LASTEXITCODE -ne 0) {
+            } elseif ($status -ne 0) {
               throw "Не подтверждены завершение службы или состояние профиля ($case)"
+            }
+            if ($case -eq 'fault') {
+              $seen = Read-ProbeReport
+              Write-Output "residue_check=$seen"
+              if ($status -eq 3 -and $seen -notin @('still_loaded', 'unloaded_on_disk')) {
+                throw 'Состояние оставшегося профиля не подтверждено'
+              }
             }
           }
           if ($retained) {

@@ -69,3 +69,63 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(trial.interpret("measure", 16, wire(report))["result"], "not_installed")
             self.assertEqual(trial.interpret("measure", 0, wire(dict(data(), template_bytes=size)))["result"],
                              "unverified")
+
+
+class ReportingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import runpy
+        cls.probe = runpy.run_path(str(SOURCE.with_name("check_residue.py")))
+
+    def test_owner_categories(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        initial = SimpleNamespace(sid_hash="private1", authentication=23, session=2,
+                                  console=2, protocol=0, flags=1, state=0, elevated=False,
+                                  refusal=lambda: None)
+        owner = Mock()
+        owner.snapshot.return_value = initial
+        self.assertEqual(trial.owner_result(owner, initial)["owner_check"], "same")
+        owner.snapshot.return_value = SimpleNamespace(**{**vars(initial), "flags": 0,
+                                                        "refusal": lambda: "locked_or_inactive"})
+        self.assertEqual(trial.owner_result(owner, initial)["owner_changes"], ["activity"])
+        owner.snapshot.return_value = SimpleNamespace(**{**vars(initial), "sid_hash": "private2"})
+        status = trial.owner_result(owner, initial)
+        self.assertEqual(status["owner_changes"], ["identity"])
+        self.assertNotIn("private", str(status))
+        owner.snapshot.side_effect = OSError("private")
+        self.assertEqual(trial.owner_result(owner, initial), {"owner_stable_at_end": False,
+                                                            "owner_check": "unavailable"})
+
+    def test_residue(self):
+        classify = self.probe["classify"]
+        missing = lambda name: False
+        self.assertEqual(classify(set(), {}, set(), missing)["result"], "no_match")
+        self.assertEqual(classify({"one", "two"}, {}, set(), missing)["result"], "ambiguous")
+        for users, state in ((set(), "unloaded_on_disk"), ({"identifier"}, "still_loaded"),
+                             ({"identifier_classes"}, "still_loaded")):
+            row = classify({"private"}, {"private": "identifier"}, users, missing)
+            self.assertEqual(row["result"], state)
+            self.assertNotIn("private", str(row))
+            self.assertNotIn("identifier", str(row))
+        for service in (None, True):
+            self.assertEqual(classify({"one"}, {"one": "id"}, set(), lambda name: service)["result"], "unknown")
+        self.assertEqual(classify({"one"}, {}, set(), missing)["result"], "unknown")
+
+    def test_save_once_and_refuse_collision(self):
+        import io
+        import json
+        import tempfile
+        from contextlib import redirect_stdout, redirect_stderr
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as temp, redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as out:
+            directory = Path(temp)
+            with patch("secrets.token_hex", return_value="sample"):
+                self.assertEqual(trial.finish({"result": "profile_retained"}, 3, directory), 3)
+                original = (directory / "relay_measure_sample.json").read_bytes()
+                self.assertEqual(json.loads(original), json.loads(out.getvalue()))
+                self.assertEqual(json.loads(original)["exit_code"], 3)
+                self.assertIsNone(json.loads(original)["uac_prompts"])
+                self.assertEqual(trial.finish({"result": "unverified"}, 2, directory), 2)
+                self.assertIn("report_write_failed", err.getvalue())
+                self.assertEqual(original, (directory / "relay_measure_sample.json").read_bytes())

@@ -15,6 +15,7 @@ import types
 
 ROOT = Path(__file__).resolve().parent
 PINS = {
+    "check_residue.py": "9a68cd893cf50aa88da7829cdb985dbf5d6ebca8e1e85fd081e2e423178d84fb",
     "RelayMeasure.cs": "6ab1a761b1a6e9fb352491a12a485333647a44f4832b5abd4497021eb44cb26b",
     "controller.ps1": "5b341c25e2de4ebcd96d4c2dc7099c2ddd6dd5eb880e2e610330c0f48a531fd3",
     "owner_preflight.py": "bb454b8c88abc55df1bbdc025d9b828a9771270749d1b41cf5f9324f6ba3060e",
@@ -169,12 +170,42 @@ def interpret(mode, code, message):
             "mode": mode, "measurements": data, "deployment_authorized": False}
 
 
+def owner_result(owner, initial):
+    try:
+        current = owner.snapshot()
+    except (OSError, ValueError, AttributeError):
+        return {"owner_stable_at_end": False, "owner_check": "unavailable"}
+    # Только категории изменений. Ни номера сеансов, ни идентификаторы не выводятся.
+    groups = {"identity": ("sid_hash", "authentication"), "session": ("session",),
+              "console": ("console", "protocol"), "activity": ("state", "flags"),
+              "elevation": ("elevated",)}
+    changed = [key for key, fields in groups.items()
+               if any(getattr(initial, field) != getattr(current, field) for field in fields)]
+    return {"owner_stable_at_end": not changed, "owner_check": "changed" if changed else "same",
+            "owner_changes": changed, "owner_end_refusal": current.refusal()}
+
+
+def finish(outcome, code, directory):
+    # Ошибка записи не стирает исходный результат, в частности код оставшегося профиля.
+    report = dict(outcome, exit_code=code, uac_prompts=None)
+    try:
+        helper = types.ModuleType("probe_report")
+        exec(compile(verified("check_residue.py"), "check_residue.py", "exec"), helper.__dict__)
+        filename = helper.save_report(directory, "relay_measure", report)
+    except (OSError, ValueError):
+        filename = "report_write_failed"
+    print(json.dumps(report, ensure_ascii=True), flush=True)
+    print(filename, file=sys.stderr)
+    return code
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--run", action="store_true", help="выполнить один опыт с временной службой")
     group.add_argument("--ci", choices=("short", "fault"), help=argparse.SUPPRESS)
     args = parser.parse_args()
+    directory = Path(os.environ["RUNNER_TEMP"]) if args.ci and os.getenv("RUNNER_TEMP") else ROOT
     tag = secrets.token_hex(12)
     phase = "preflight"
     try:
@@ -185,8 +216,7 @@ def main():
         else:
             report = owner.facts()
             if not args.run or report["result"] != "preflight_only":
-                print(json.dumps(report))
-                return 0 if report["result"] == "preflight_only" else 2
+                return finish(report, 0 if report["result"] == "preflight_only" else 2, directory)
             initial = owner.snapshot()
             require(initial.refusal() is None)
         mode = args.ci or "measure"
@@ -198,17 +228,12 @@ def main():
         phase = "report"
         outcome = interpret(mode, code, message)
         if not args.ci:
-            try:
-                outcome["owner_stable_at_end"] = owner.snapshot() == initial
-            except (OSError, ValueError):
-                outcome["owner_stable_at_end"] = False
-        print(json.dumps(outcome))
-        if outcome["result"] == "profile_retained":
-            return 3
-        return 0 if outcome["result"] == "completed" else 2
+            outcome.update(owner_result(owner, initial))
+        status = {"profile_retained": 3, "completed": 0}.get(outcome["result"], 2)
     except (ValueError, OSError, AttributeError) as error:
-        print(json.dumps({"result": "unverified", "phase": phase, "winerror": getattr(error, "winerror", None)}))
-        return 2
+        outcome = {"result": "unverified", "phase": phase, "winerror": getattr(error, "winerror", None)}
+        status = 2
+    return finish(outcome, status, directory)
 
 
 if __name__ == "__main__":
