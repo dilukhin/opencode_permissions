@@ -1,3 +1,12 @@
+#if DISPOSABLE_PROFILE
+// На стенде этот модуль передаётся компилятору отдельным файлом.
+using System;
+using System.IO;
+using System.ComponentModel;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Threading;
+#endif
 
 // Единственный запуск от имени владельца. Второй этап не принимает путь, SID или имя цели.
 sealed partial class RelayMeasure
