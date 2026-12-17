@@ -14,7 +14,7 @@ def data():
                   idle_cpu_100ns=0, resident_bytes=-1, commit_bytes=8192, peak_working_set_bytes=8192,
                   profile_bytes_1=-1, profile_bytes_10=-1, profile_bytes_after=0, helper_step=5,
                   profile_clear=1, profile_storage_1=-1, profile_storage_10=-1, profile_storage_after=0,
-                  total_ms=605000, payload_bytes=1024)
+                  total_ms=605000, payload_bytes=1024, profile_unloaded=1, unload_wait_ms=200, record_state=0)
     for i in range(1, 11):
         report["start_ms_%d" % i] = 100
         report["stop_ms_%d" % i] = 50
@@ -46,7 +46,8 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(trial.interpret("measure", 0, wire({**data(), **patch}))["result"], "unverified")
 
     def test_fault_never_passes_for_local_measurement(self):
-        msg = wire(dict(clean=1, stopped=1, created=1, removed=1, stage=90, helper_step=5,
+        msg = wire(dict(clean=1, stopped=1, created=1, removed=1, stage=90, helper_step=5, error=-2146233079,
+                        profile_unloaded=1, record_state=0, unload_wait_ms=100,
                         profile_clear=1, profile_storage_after=0, profile_bytes_after=0))
         self.assertEqual(trial.interpret("fault", 15, msg)["result"], "completed")
         self.assertEqual(trial.interpret("measure", 15, msg)["result"], "unverified")
@@ -57,11 +58,31 @@ class ProbeTests(unittest.TestCase):
                 trial.interpret("measure", 0, wire(data()) + suffix)
 
     def test_retained_is_not_clean(self):
-        fields = dict(data(), profile_unloaded=0, profile_clear=0, profile_bytes_after=1000,
+        fields = dict(data(), record_state=1, profile_unloaded=0, profile_clear=0, profile_bytes_after=1000,
                       profile_storage_after=1000)
         self.assertEqual(trial.interpret("measure", 0, wire(fields))["result"], "profile_retained")
         for patch in (dict(removed=0), dict(clean=0), dict(profile_error=5), dict(profile_unloaded=1)):
             self.assertEqual(trial.interpret("measure", 0, wire({**fields, **patch}))["result"], "unverified")
+
+    def test_second_process_must_agree(self):
+        for state in (-1, 1, 2, 3):
+            fields = dict(data(), record_state=state)
+            self.assertEqual(trial.interpret("measure", 0, wire(fields))["result"], "unverified")
+        fields = dict(data(), profile_unloaded=0, profile_clear=0, profile_bytes_after=100,
+                      profile_storage_after=100)
+        for state in (-1, 0, 2, 3):
+            self.assertEqual(trial.interpret("measure", 0, wire(dict(fields, record_state=state)))["result"],
+                             "unverified")
+
+    def test_contradictions_are_not_cleanup(self):
+        for patch in (dict(profile_unloaded=0), dict(unload_wait_ms=-1), dict(profile_matched=1),
+                      dict(profile_api_success=1), dict(profile_matched=0, profile_api_success=1)):
+            self.assertEqual(trial.interpret("measure", 0, wire(dict(data(), **patch)))["result"], "unverified")
+        fields = dict(data(), profile_matched=1, profile_api_success=1)
+        self.assertEqual(trial.interpret("measure", 0, wire(fields))["result"], "completed")
+        for patch in (dict(profile_exception=1), dict(profile_error=5), dict(helper_error=5)):
+            fields = dict(data(), stage=90, error=-2146233079, **patch)
+            self.assertEqual(trial.interpret("fault", 15, wire(fields))["result"], "unverified")
 
     def test_large_template_stops_before_install(self):
         for size in (-1, 100 * 1024**2 + 1):

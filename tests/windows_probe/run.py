@@ -16,8 +16,8 @@ import types
 ROOT = Path(__file__).resolve().parent
 PINS = {
     "check_residue.py": "9a68cd893cf50aa88da7829cdb985dbf5d6ebca8e1e85fd081e2e423178d84fb",
-    "RelayMeasure.cs": "6ab1a761b1a6e9fb352491a12a485333647a44f4832b5abd4497021eb44cb26b",
-    "controller.ps1": "5b341c25e2de4ebcd96d4c2dc7099c2ddd6dd5eb880e2e610330c0f48a531fd3",
+    "RelayMeasure.cs": "80885560922397ca71cf6b1f66d47851d110773511123199ae499f61ba148781",
+    "controller.ps1": "3f8ba28210e347dbb7073ec5f05b36c9d8853847455d09ec4b0e0356d2933c7c",
     "owner_preflight.py": "bb454b8c88abc55df1bbdc025d9b828a9771270749d1b41cf5f9324f6ba3060e",
 }
 
@@ -135,7 +135,7 @@ def interpret(mode, code, message):
              "profile_bytes_1", "profile_bytes_10", "profile_bytes_after", "payload_bytes",
              "profile_storage_1", "profile_storage_10", "profile_storage_after", "profile_clear"}
     fixed.update(f"{phase}_ms_{i}" for i in range(1, 11) for phase in ("start", "stop"))
-    optional = {"template_step", "template_error", "unload_wait_ms", "profile_unloaded", "profile_matched", "profile_api_success"}
+    optional = {"template_step", "template_error", "record_state", "unload_wait_ms", "profile_unloaded", "profile_matched", "profile_api_success"}
     errors = {"profile_exception", "stage", "error", "helper_error", "helper_line", "compiler_error", "profile_error"}
     data = {}
     for line in message.splitlines():
@@ -148,10 +148,16 @@ def interpret(mode, code, message):
         return {"result": "not_installed", "mode": mode, "measurements": data,
                 "controller_code": code, "deployment_authorized": False}
     service_clean = all(data.get(k) == 1 for k in ("created", "stopped", "removed", "clean"))
-    clean = (data.get("profile_clear") == 1 and data.get("profile_bytes_after") == 0
+    # Повторный осмотр в другом процессе должен согласоваться с результатом контроллера.
+    # Исходный журнал и сведения из него не являются разрешением на удаление.
+    success_pair = (data.get("profile_matched"), data.get("profile_api_success"))
+    clean = (data.get("profile_clear") == 1 and data.get("record_state") == 0
+             and data.get("profile_unloaded") == 1 and success_pair in ((None, None), (1, 1))
+             and not ({"profile_error", "profile_exception"} & data.keys())
+             and data.get("profile_bytes_after") == 0
              and data.get("profile_storage_after") == 0)
     # Отдельный неприёмочный результат. Его нельзя считать успешной очисткой.
-    held = (data.get("profile_unloaded") == 0 and data.get("profile_clear") == 0
+    held = (data.get("record_state") == 1 and data.get("profile_unloaded") == 0 and data.get("profile_clear") == 0
             and data.get("profile_bytes_after", -1) > 0 and data.get("profile_storage_after", -1) >= 0
             and not ({"profile_error", "profile_exception", "profile_matched", "profile_api_success"} & data.keys()))
     ok = code == 0 and data.keys() - optional == fixed and data["cycles"] == 10
@@ -162,7 +168,9 @@ def interpret(mode, code, message):
     if mode == "measure":
         ok = ok and 0 <= data["template_bytes"] <= 100 * 1024**2
     if mode == "fault":
-        ok = code == 15 and data.get("stage") == 90
+        ok = (code == 15 and data.get("stage") == 90 and "error" in data
+              and not ({"helper_error", "helper_line", "compiler_error"} & data.keys()))
+    ok = ok and data.get("unload_wait_ms", -1) >= 0
     state = "unverified"
     if service_clean and data.get("helper_step") == 5 and ok:
         state = "completed" if clean else "profile_retained" if held else "unverified"

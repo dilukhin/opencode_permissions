@@ -35,10 +35,11 @@ sealed class RelayMeasure : ServiceBase
         if (args[0] == "child") {
             try { Verify(); return 0; } catch { return 13; }
         }
-        if (args[0] != "measure" && args[0] != "short" && args[0] != "fault") return 14;
+        if (args[0] != "measure" && args[0] != "short" && args[0] != "fault" && args[0] != "inspect") return 14;
         try {
             Check(new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator));
             Check(Process.GetCurrentProcess().SessionId != 0 || args[0] != "measure");
+            if (args[0] == "inspect") return InspectRecord();
             stage = 10;
             long template = TemplateBytes();
             Emit("template_bytes", template);
@@ -89,6 +90,11 @@ sealed class RelayMeasure : ServiceBase
                 Native(GetTokenInformation(id.Token, 20, buffer, 4, out used));
                 Check(Marshal.ReadInt32(buffer) == 0);
             } finally { Marshal.FreeHGlobal(buffer); }
+        }
+        // Если запись уже существует, служба и потомок не должны иметь к ней доступа.
+        if (File.Exists(Record)) {
+            Denied(Record, FileAccess.Read);
+            Denied(Record, FileAccess.Write);
         }
         Denied(Private, FileAccess.Read);
         Denied(Private, FileAccess.Write);
@@ -290,15 +296,95 @@ sealed class RelayMeasure : ServiceBase
         Emit("profile_storage_" + tag, storage);
     }
 
-    static bool ReleaseProfile(string sid, int maxWait)
+    // Связываем первый запуск с конкретным каталогом. Путь берём только из Label.
+    // Данные остаются внутри закрытого каталога контроллера до конца испытания.
+    static readonly string Record = Path.Combine(Root, "profile.dat");
+    static string original;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct FileInfoNative {
+        public uint attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME created, accessed, written;
+        public uint volume, sizeHi, sizeLo, links, indexHi, indexLo;
+    }
+    [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(
+        string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32", SetLastError=true)]
+    static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle file,
+                                                  out FileInfoNative data);
+
+    static string Identity(string sid)
+    {
+        Check(Matches(sid));
+        // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+        using (var h = CreateFile(Profile, 0x80, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+            Native(!h.IsInvalid);
+            FileInfoNative info;
+            Native(GetFileInformationByHandle(h, out info));
+            Check((info.attributes & 0x410) == 0x10 && (info.indexHi != 0 || info.indexLo != 0));
+            return String.Format(System.Globalization.CultureInfo.InvariantCulture,
+                "1|{0}|{1}|{2:X8}|{3:X8}{4:X8}|{5:X8}{6:X8}", Label, sid, info.volume,
+                info.indexHi, info.indexLo, info.created.dwHighDateTime, info.created.dwLowDateTime);
+        }
+    }
+
+    static void Capture(string sid)
+    {
+        Check(original == null);
+        string value = Identity(sid);
+        byte[] bytes = System.Text.Encoding.ASCII.GetBytes(value);
+        using (var stream = new FileStream(Record, FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush(true);
+        }
+        Check(ReadRecord() == value && value == Identity(sid));
+        original = value;
+    }
+
+    static string ReadRecord()
+    {
+        Check((File.GetAttributes(Root) & FileAttributes.ReparsePoint) == 0);
+        var info = new FileInfo(Record);
+        Check((info.Attributes & FileAttributes.ReparsePoint) == 0 && info.Length > 0 && info.Length <= 256);
+        return File.ReadAllText(Record, System.Text.Encoding.ASCII);
+    }
+
+    // Повторная сверка в отдельном процессе. В этом режиме нет вызова DeleteProfile.
+    static int InspectRecord()
+    {
+        string record = ReadRecord();
+        string[] fields = record.Split('|');
+        Check(fields.Length == 6 && fields[0] == "1" && fields[1] == Label);
+        string sid = fields[2];
+        Check(System.Text.RegularExpressions.Regex.IsMatch(sid, @"\AS-1-5-80(-[0-9]{1,10}){5}\z"));
+        Check(new SecurityIdentifier(sid).Value == sid);
+        var manager = OpenSCManager(null, null, 1);
+        Native(manager != IntPtr.Zero);
+        try {
+            Check(Gone(manager));
+            bool absent = Absent(sid);
+            bool unloaded = Unloaded(sid);
+            if (!absent) Check(Identity(sid) == record);
+            Check(Gone(manager) && ReadRecord() == record && Absent(sid) == absent && Unloaded(sid) == unloaded);
+            if (!absent) Check(Identity(sid) == record);
+            Emit("record_state", absent ? 0 : unloaded ? 2 : 1);
+            return 0;
+        } finally { CloseServiceHandle(manager); }
+    }
+
+    static bool ReleaseProfile(IntPtr manager, string sid, int maxWait)
     {
         // Вызывается только после подтверждения удаления нашей службы и исходного отсутствия профиля.
         var waiting = Stopwatch.StartNew();
         while (!Unloaded(sid) && waiting.ElapsedMilliseconds < maxWait) Thread.Sleep(1000);
         Emit("unload_wait_ms", waiting.ElapsedMilliseconds);
-        Emit("profile_unloaded", Unloaded(sid) ? 1 : 0);
+        bool unloaded = Unloaded(sid);
+        Emit("profile_unloaded", unloaded ? 1 : 0);
+        if (!unloaded) return false;
         if (Absent(sid)) return true;
-        if (!Unloaded(sid) || !Matches(sid)) return false;
+        if (!Unloaded(sid) || original == null || !Gone(manager)) return false;
+        Check(original == ReadRecord() && Identity(sid) == original && Unloaded(sid) && Gone(manager));
         Emit("profile_matched", 1);
         if (!DeleteProfile(sid, Profile, null)) {
             Emit("profile_error", Marshal.GetLastWin32Error());
@@ -325,6 +411,8 @@ sealed class RelayMeasure : ServiceBase
                 Check(String.Equals(proc.MainModule.FileName, Image, StringComparison.OrdinalIgnoreCase));
                 int actual;
                 Check(State(service, out actual) == 4 && actual == pid && !proc.HasExited);
+                if (i == 1) Capture(sid);
+                else Check(original == Identity(sid) && original == ReadRecord());
                 if (mode == "fault") { stage = 90; throw new InvalidOperationException(); }
                 Emit("start_ms_" + i, start);
                 if (i == 10) {
@@ -398,7 +486,7 @@ sealed class RelayMeasure : ServiceBase
                     Emit("removed", gone ? 1 : 0);
                     if (fresh && stopped && gone) {
                         bool cleared = false;
-                        try { cleared = ReleaseProfile(sid, mode == "measure" ? 90000 : 10000); } catch (Exception e) { Emit("profile_exception", e.HResult); }
+                        try { cleared = ReleaseProfile(manager, sid, mode == "measure" ? 90000 : 10000); } catch (Exception e) { Emit("profile_exception", e.HResult); }
                         Emit("profile_clear", cleared ? 1 : 0);
                         ProfileBytes(sid, "after");
                     }

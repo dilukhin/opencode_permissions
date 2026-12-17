@@ -67,6 +67,14 @@ try {
     $canErase = ($code -eq 16 -and $report -notmatch 'created=') -or
         ($report -match '(?m)^removed=1\r?$' -and $report -match '(?m)^stopped=1\r?$') -or
         ($code -eq 15 -and $report -match '(?m)^stage=[12]\r?$' -and $report -notmatch 'created=')
+    if ($canErase -and $report -match '(?m)^created=1\r?$' -and [IO.File]::Exists([IO.Path]::Combine($root,'profile.dat'))) {
+        $check = Invoke-MeasureProgram $exe 'inspect'
+        if ($check.status -eq 0 -and $check.text -match '\Arecord_state=[012]\r?\n\z') {
+            $report += $check.text
+        } else {
+            $report += "record_state=-1`n"
+        }
+    }
     $step = 5
 } catch {
     $report += "helper_error=$($_.Exception.HResult)`nhelper_line=$($_.InvocationInfo.ScriptLineNumber)`n"
@@ -76,7 +84,7 @@ try {
     if ($owned -and $canErase) {
         try {
             if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) { throw 'link' }
-            foreach ($leaf in @('Trial.cs','Trial.exe','code.dat','owner.dat')) {
+            foreach ($leaf in @('Trial.cs','Trial.exe','code.dat','owner.dat','profile.dat')) {
                 [IO.File]::Delete([IO.Path]::Combine($root, $leaf))
             }
             [IO.Directory]::Delete($root, $false)
