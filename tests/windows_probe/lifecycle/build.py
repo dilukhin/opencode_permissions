@@ -7,7 +7,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 BASE = HERE.parent
-KIT = "20261218-R1"
+KIT = "20261218-R2"
 
 
 def subset(source, names):

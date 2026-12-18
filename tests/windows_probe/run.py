@@ -160,7 +160,7 @@ def interpret(mode, code, message):
     held = (data.get("record_state") == 1 and data.get("profile_unloaded") == 0 and data.get("profile_clear") == 0
             and data.get("profile_bytes_after", -1) > 0 and data.get("profile_storage_after", -1) >= 0
             and not ({"profile_error", "profile_exception", "profile_matched", "profile_api_success"} & data.keys()))
-    ok = code == 0 and data.keys() - optional == fixed and data["cycles"] == 10
+    ok = mode in ("measure", "short") and code == 0 and data.keys() - optional == fixed and data["cycles"] == 10
     ok = ok and all(data[f"{phase}_ms_{i}"] >= 0 for i in range(1, 11) for phase in ("start", "stop"))
     ok = ok and data["idle_ms"] >= (600000 if mode == "measure" else 3000)
     ok = ok and data["idle_cpu_100ns"] >= 0 and data["commit_bytes"] > 0
@@ -168,8 +168,11 @@ def interpret(mode, code, message):
     if mode == "measure":
         ok = ok and 0 <= data["template_bytes"] <= 100 * 1024**2
     if mode == "fault":
-        ok = (code == 15 and data.get("stage") == 90 and "error" in data
-              and not ({"helper_error", "helper_line", "compiler_error"} & data.keys()))
+        expected = {"created", "template_bytes", "payload_bytes", "stopped", "removed", "clean",
+                    "stage", "error", "helper_step", "profile_bytes_after", "profile_storage_after", "profile_clear"}
+        ok = (code == 15 and data.keys() - optional == expected and data["stage"] == 90
+              and data["error"] == -2146233079 and data["payload_bytes"] > 0)
+    ok = ok and data.get("template_bytes", -1) >= 0 and not {"template_error", "template_step"} & data.keys()
     ok = ok and data.get("unload_wait_ms", -1) >= 0
     state = "unverified"
     if service_clean and data.get("helper_step") == 5 and ok:

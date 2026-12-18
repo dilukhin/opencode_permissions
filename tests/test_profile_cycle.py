@@ -36,10 +36,13 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.lib["verified"](name)
 
-    def test_begin(self):
-        first = dict(template_bytes=1000, created=1, payload_bytes=1100, start_ms_1=300, stop_ms_1=70,
+    def begin_fields(self):
+        return dict(template_bytes=1000, created=1, payload_bytes=1100, start_ms_1=300, stop_ms_1=70,
                      profile_bytes_1=1000, profile_storage_1=1000, cycles=1, total_ms=400,
                      stopped=1, removed=1, journal=1, helper_step=5, clean=1)
+
+    def test_begin(self):
+        first = self.begin_fields()
         self.assertEqual(self.parse("begin", first), "ready_to_reboot")
         for key in first:
             self.assertEqual(self.parse("begin", {k: v for k, v in first.items() if k != key}), "unverified")
@@ -59,12 +62,37 @@ class LifecycleTests(unittest.TestCase):
 
     def test_missing_or_changed_begin(self):
         path = self.root / "cycle_begin.json"
-        report = dict(phase="begin", kit=self.lib["KIT"], result="ready_to_reboot", owner_check="same", exit_code=0)
+        report = dict(phase="begin", kit=self.lib["KIT"], owner_check="same", owner_changes=[],
+                      owner_end_refusal=None, owner_stable_at_end=True, deployment_authorized=False)
+        fields = self.begin_fields()
+        report.update(self.lib["parse_phase"]("begin", 0, "".join(f"{k}={v}\n" for k, v in fields.items())))
+        self.lib["finalize"](report)
+        self.assertEqual(report["cleanup"], "pending")
         path.write_text(json.dumps(report))
         self.assertTrue(self.lib["prior_ok"](self.root))
         for key in report:
-            path.write_text(json.dumps(dict(report, **{key: None})))
+            path.write_text(json.dumps({k: v for k, v in report.items() if k != key}))
             self.assertFalse(self.lib["prior_ok"](self.root))
+
+        for change in (dict(exit_code=False), dict(controller_code=0.0), dict(cleanup="complete"),
+                       dict(measurements=dict(fields, journal=True)), dict(measurements=dict(fields, journal=0))):
+            path.write_text(json.dumps({**report, **change}))
+            self.assertFalse(self.lib["prior_ok"](self.root))
+        path.write_text('{"phase":"begin",' + json.dumps(report)[1:])
+        with self.assertRaises(ValueError):
+            self.lib["prior_ok"](self.root)
+
+    def test_completion_requires_stable_owner(self):
+        for result in ("profile_removed", "already_absent"):
+            report = dict(phase="finish", result=result, owner_check="same", owner_changes=[],
+                          owner_end_refusal=None, owner_stable_at_end=True)
+            self.lib["finalize"](report)
+            self.assertEqual((report["exit_code"], report["cleanup"]), (0, "complete"))
+            for change in (dict(owner_check="changed"), dict(owner_stable_at_end=False),
+                           dict(owner_end_refusal="locked"), dict(result="unverified"), dict(phase="begin")):
+                bad = {**report, **change}
+                self.lib["finalize"](bad)
+                self.assertEqual((bad["exit_code"], bad["cleanup"]), (2, "unknown"))
 
     def test_no_extra_fields_or_commands(self):
         for value in ("path=private", "other=1", "stage=1\nstage=2"):

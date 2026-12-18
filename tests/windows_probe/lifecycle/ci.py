@@ -37,6 +37,7 @@ def test():
         # Сначала проверяем реальный код без журнала. Удаление недопустимо.
         require(run("finish")["measurements"].get("stage") == 61)
         first = run("begin")
+        limit = 100 * 1024**2
         if first["measurements"].get("template_bytes", 0) > 100 * 1024**2:
             require(first["measurements"].get("stage") == 51 and "created" not in first["measurements"])
             # Отдельная временная сборка для сервера с системным шаблоном > 1 ГиБ.
@@ -47,9 +48,19 @@ def test():
             value = value.replace(old, b"Check(bytes >= 0 && bytes <= 3L * 1024 * 1024 * 1024);")
             cs.write_bytes(value)
             lib["PINS"][cs.name] = hashlib.sha256(value).hexdigest()
+            limit = 3 * 1024**3
             first = run("begin")
-        require(first["measurements"].get("journal") == 1 and first["controller_code"] == 0)
-        require(first["measurements"].get("cycles") == 1 and first["measurements"].get("removed") == 1)
+        # Применяем тот же разбор ко всем полям. Меняется только предел тестовой сборки.
+        fields = first["measurements"]
+        require(first["controller_code"] == 0 and 0 <= fields["template_bytes"] <= limit)
+        if limit > 100 * 1024**2:
+            require(fields["template_bytes"] > 100 * 1024**2 and first["result"] == "unverified")
+            require(set(fields) == {"template_bytes", "created", "payload_bytes", "start_ms_1",
+                                    "stop_ms_1", "profile_bytes_1", "profile_storage_1", "cycles",
+                                    "total_ms", "stopped", "removed", "journal", "helper_step", "clean"})
+            require(fields["helper_step"] == 5 and lib["valid_begin"](fields, limit))
+        else:
+            require(first["result"] == "ready_to_reboot")
         require(run("begin")["measurements"].get("stage") == 52)
         with zipfile.ZipFile(package) as z:
             payload = z.read("RelayMeasure.cs")

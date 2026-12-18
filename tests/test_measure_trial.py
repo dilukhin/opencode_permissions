@@ -46,11 +46,15 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(trial.interpret("measure", 0, wire({**data(), **patch}))["result"], "unverified")
 
     def test_fault_never_passes_for_local_measurement(self):
-        msg = wire(dict(clean=1, stopped=1, created=1, removed=1, stage=90, helper_step=5, error=-2146233079,
+        msg = wire(dict(template_bytes=1000, payload_bytes=500, clean=1, stopped=1, created=1, removed=1, stage=90, helper_step=5, error=-2146233079,
                         profile_unloaded=1, record_state=0, unload_wait_ms=100,
                         profile_clear=1, profile_storage_after=0, profile_bytes_after=0))
         self.assertEqual(trial.interpret("fault", 15, msg)["result"], "completed")
         self.assertEqual(trial.interpret("measure", 15, msg)["result"], "unverified")
+
+        for wrong in (msg.replace("-2146233079", "1"), msg.replace("payload_bytes=500", "payload_bytes=0"),
+                      msg.replace("template_bytes=1000", "template_bytes=-1"), msg + "cycles=10"):
+            self.assertEqual(trial.interpret("fault", 15, wrong)["result"], "unverified")
 
     def test_refuse_unexpected_output(self):
         for suffix in ("clean=0", "path=C:", "foo=1234", "test=1.5"):
@@ -150,3 +154,34 @@ class ReportingTests(unittest.TestCase):
                 self.assertEqual(trial.finish({"result": "unverified"}, 2, directory), 2)
                 self.assertIn("report_write_failed", err.getvalue())
                 self.assertEqual(original, (directory / "relay_measure_sample.json").read_bytes())
+
+
+class DisposableTests(unittest.TestCase):
+    def test_exact_reports_and_independent_residue(self):
+        import json
+        import runpy
+        assess = runpy.run_path(str(SOURCE.with_name("ci_measure.py")))["assess"]
+        for code in (0, 3):
+            values = data()
+            residue = {"result": "no_match"}
+            if code:
+                values.update(profile_unloaded=0, record_state=1, profile_clear=0, profile_bytes_after=100,
+                              profile_storage_after=100)
+                residue = dict(result="still_loaded", directory=True, registered=True,
+                               hive_visible=True, service_present=False)
+            report = dict(trial.interpret("short", 0, wire(values)), exit_code=code, uac_prompts=None)
+            raw = json.dumps(report).encode()
+            self.assertEqual(assess("short", code, raw, raw, residue),
+                             "retained_without_journal" if code else "complete")
+            for bad in (dict(result="ambiguous"), dict(residue, service_present=True),
+                        dict(result="no_match") if code else dict(result="still_loaded")):
+                with self.assertRaises(ValueError):
+                    assess("short", code, raw, raw, bad)
+            for bad in (raw.replace(b'"created": 1', b'"created": true'), b'{"mode":"short",' + raw[1:],
+                        raw.replace(b'"removed": 1', b'"removed": 0'), raw.replace(b"null", b"NaN")):
+                with self.assertRaises(ValueError):
+                    assess("short", code, bad, bad, residue)
+            with self.assertRaises(ValueError):
+                assess("short", code, raw + b'x', raw, residue)
+            with self.assertRaises(ValueError):
+                assess("fault", code, raw, raw, residue)

@@ -3,6 +3,8 @@ on:
   pull_request:
     paths:
       - 'tests/windows_probe/**'
+      - 'tests/test_measure_trial.py'
+      - 'tests/test_profile_cycle.py'
       - '.github/workflows/windows-isolation-trial.yml'
       - 'tests/yc59_windows/isolation_trial.py'
       - 'tests/yc59_windows/trial_resources.py'
@@ -130,13 +132,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'deferred_build_failed' }
           & $exe seal
           if ($LASTEXITCODE -ne 0) { throw 'deferred_prepare_failed' }
-          & $exe finish
-          if ($LASTEXITCODE -ne 0) { throw 'deferred_resume_failed' }
-          & $exe finish
-          $replay = $LASTEXITCODE
-          if ($replay -ne 15) { throw 'deferred_replay_accepted' }
-          & $exe verify
-          if ($LASTEXITCODE -ne 0) { throw 'deferred_absence_unverified' }
+          $result = @(& $exe finish)
+          if ($LASTEXITCODE -ne 0 -or ($result -join ',') -cne 'reboot=1,unloaded=1,matched=1,deleted=1,absent=1') { throw 'deferred_resume_failed' }
+          Write-Output $result
+          $repeat = @(& $exe finish)
+          if ($LASTEXITCODE -ne 15 -or ($repeat -join ',') -cne 'stage=61,error=-2146233079') { throw 'deferred_replay_accepted' }
+          $check = @(& $exe verify)
+          if ($LASTEXITCODE -ne 0 -or ($check -join ',') -cne 'verified=1') { throw 'deferred_absence_unverified' }
+          Write-Output $check
           [IO.File]::Delete((Join-Path $base 'profile.dat'))
           [IO.File]::Delete((Join-Path $base 'users.flag'))
           [IO.File]::Delete($exe)
@@ -161,6 +164,10 @@ jobs:
   measure:
     runs-on: windows-2022
     timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fault, short]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -168,48 +175,24 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.14'
-      - name: Проверить удаление после сбоя и десять циклов с коротким простоем
-        shell: pwsh
+      - name: Проверить службу и независимо установить состояние профиля
+        run: python -I -B -S tests/windows_probe/ci_measure.py ${{ matrix.scenario }}
+
+  cleanup-acceptance:
+    if: always()
+    needs: [measure, deferred, cycle-begin, cycle-finish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Проверить все обязательные сценарии очистки
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        shell: python
         run: |
-          $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-          & $csc /nologo /noconfig /platform:x64 /reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll "/out:$env:RUNNER_TEMP\MeasureBuild.exe" .\tests\windows_probe\RelayMeasure.cs
-          if ($LASTEXITCODE -ne 0) { throw 'Ошибка компиляции' }
-          $retained = $false
-          $probe = Join-Path $env:GITHUB_WORKSPACE 'tests/windows_probe/check_residue.py'
-          $measure = Join-Path $env:GITHUB_WORKSPACE 'tests/windows_probe/run.py'
-          Set-Location -LiteralPath $env:RUNNER_TEMP
-          function Read-ProbeReport {
-            $lines = python -I -B -S $probe
-            if ($LASTEXITCODE -ne 0) { throw 'Не удалось прочитать состояние профиля' }
-            return ($lines | ConvertFrom-Json).result
-          }
-          if ((Read-ProbeReport) -ne 'no_match') { throw 'Обнаружены следы до проверки' }
-          foreach ($case in @('fault', 'short')) {
-            $old = @(Get-ChildItem -Filter 'relay_measure_*.json' -File).Name
-            $lines = python -I -B -S $measure --ci $case
-            $status = $LASTEXITCODE
-            Write-Output $lines
-            $new = @(Get-ChildItem -Filter 'relay_measure_*.json' -File | Where-Object { $_.Name -notin $old })
-            if ($new.Count -ne 1) { throw 'Нет отдельного файла отчёта' }
-            $data = Get-Content -LiteralPath $new[0].FullName -Raw | ConvertFrom-Json
-            if ($data.exit_code -ne $status -or $data.result -ne ($lines | ConvertFrom-Json).result) {
-              throw 'Файл не совпадает с результатом контроллера'
-            }
-            if ($status -eq 3) {
-              $retained = $true
-              Write-Warning "Служба удалена, профиль остался загруженным. Приёмка по диску не пройдена."
-            } elseif ($status -ne 0) {
-              throw "Не подтверждены завершение службы или состояние профиля ($case)"
-            }
-            if ($case -eq 'fault') {
-              $seen = Read-ProbeReport
-              Write-Output "residue_check=$seen"
-              if ($status -eq 3 -and $seen -notin @('still_loaded', 'unloaded_on_disk')) {
-                throw 'Состояние оставшегося профиля не подтверждено'
-              }
-            }
-          }
-          if ($retained) {
-            'Профиль службы остался загруженным. Очистка диска не подтверждена.' >> $env:GITHUB_STEP_SUMMARY
-            throw 'Проверка удаления профиля не пройдена'
-          }
+          import json, os
+          results = {k: v["result"] for k, v in json.loads(os.environ["RESULTS"]).items()}
+          print(results)
+          required = {"measure", "deferred", "cycle-begin", "cycle-finish"}
+          if results != dict.fromkeys(required, "success"):
+              raise SystemExit("Отложенная очистка не подтверждена")
+          print("Проверены этапы очистки на одноразовых машинах с имитацией смены загрузки.")
