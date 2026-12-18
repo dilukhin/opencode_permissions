@@ -194,7 +194,7 @@ sealed class IsolationFixture : ServiceBase
         }
         if (Exchange("approve", false) != "refused" || Exchange("propose", true) != "pending")
             return;
-        for (int i = 0; i < 80; ++i)
+        for (int i = 0; i < 640; ++i)
         {
             string status = Exchange("status", false);
             if (status == "consumed" || status == "active" || status == "rejected")
@@ -207,7 +207,7 @@ sealed class IsolationFixture : ServiceBase
                 return;
             }
             if (status != "pending") return;
-            System.Threading.Thread.Sleep(50);
+            System.Threading.Thread.Sleep(100);
         }
     }
 

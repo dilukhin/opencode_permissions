@@ -12,6 +12,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
+import owner_choice
 import windows_owner_boundary as boundary
 import windows_owner_pipe as pipes
 from runtime.approval_owner import ledger
@@ -36,12 +37,15 @@ class Trial:
         self.delivered = threading.Event()
         self.result = None
         self.result_reads = 0
-        self.book = ledger.Ledger(owner.sid, [agent.sid], self.policy, self.host, ttl=10,
+        self.book = ledger.Ledger(owner.sid, [agent.sid], self.policy, self.host, ttl=60 if relay is not None else 10,
                                   canonicalizer=self.canonical, consume_check=self.check, clock=clock)
         self.lock = threading.Lock()
         self.pending = threading.Event()
         self.bound = None
         self.consumed = 0
+        self.review_started = False
+        self.reviewed = None
+        self.expires = None
 
     def canonical(self, operation):
         if operation != self.operation:
@@ -64,6 +68,7 @@ class Trial:
             try:
                 if channel == "agent" and principal == self.agent and pid == self.service_pid:
                     if raw == b"propose" and self.bound is None:
+                        self.expires = self.book.clock() + self.book.ttl
                         entry = self.book.handle("agent", principal.sid,
                                                  dict(action="propose", operation=self.operation))
                         self.bound = {k: entry[k] for k in ("request_id", "operation_sha256")}
@@ -85,6 +90,10 @@ class Trial:
                     ledger.keys(request, ("request_id", "operation_sha256", "action", "decision"))
                     if request["action"] != "decide":
                         return b"refused"
+                    if self.relay is not None:
+                        if request != self.reviewed or self.book.clock() >= self.expires:
+                            return b"refused"
+                        self.reviewed = None
                     entry = self.book.handle("decision", principal.sid, request)
                     if entry["state"] == "approved":
                         entry = self.book.handle("agent", self.agent.sid, dict(action="consume", **self.bound))
@@ -157,6 +166,21 @@ def exercise(name, image, sid, state, control, *, relay=None, reject=False):
                 raise RuntimeError("Подменена операция")
             expected_result = b"rejected" if reject else (b"active" if relay is not None else b"consumed")
             choice = "reject" if reject else "approve"
+            if relay is not None:
+                # Только CI. Настоящее окно здесь не открывается. Проверка реального
+                # маркера сервера остаётся в live(), модель консоли нужна только для диалога.
+                from dataclasses import replace
+                from unittest.mock import patch
+                simulated = replace(initial, elevated=False, flags=1, protocol=0, state=0)
+                attempt = json.dumps(dict(trial.bound, action="decide", decision="approve")).encode("ascii")
+                if pipes.call(transport.addresses["decision"], attempt, expected_owner=owner,
+                              expected_pid=os.getpid()) != b"refused" or relay.attempts:
+                    raise RuntimeError("Решение принято до показа карточки")
+                with patch.object(owner_choice, "prompt", return_value=7 if reject else 6) as box, \
+                        patch.object(owner_choice, "snapshot", return_value=simulated):
+                    reviewed = owner_choice.review(trial)
+                if box.call_count != 1 or reviewed != dict(trial.bound, action="decide", decision=choice):
+                    raise RuntimeError("Не подтверждена привязка тестового решения")
             response = b"rejected" if reject else b"consumed"
             for decision, expected in ((choice, response), ("approve", b"refused")):
                 request = json.dumps(dict(action="decide", decision=decision, **trial.bound)).encode("ascii")
@@ -177,7 +201,8 @@ def exercise(name, image, sid, state, control, *, relay=None, reject=False):
                 raise RuntimeError("Обмен не завершён")
         trial.book.close()
         return dict(automatic_fixture=True, owner_console=True, same_sid_child_refused=True,
-                    human_confirmation=False, desktop_refusal=initial.refusal(), consumed=trial.consumed,
+                    human_confirmation=False, simulated_cards=int(relay is not None),
+                    desktop_refusal=initial.refusal(), consumed=trial.consumed,
                     fixture_result=trial.result.decode("ascii"), result_seen=True, result_reads=trial.result_reads,
                     authorized_status_calls=relay.attempts if relay is not None else 0,
                     real_execution=False)
