@@ -40,13 +40,32 @@ def perform(api, project, *, expect_edit):
     if ([p["name"] for p in tools] != [name for name, _ in CALLS] or len(tools) != 5
             or any(p["state"]["status"] != "completed" for p in tools)):
         raise AssertionError("Нарушена последовательность пяти инструментов")
-    for idx, word in ((0, "sample"), (1, "sample"), (4, "revised")):
+    for idx, word in ((0, "sample"), (1, "sample"), (2, "?? sample.txt"), (4, "revised")):
         if not any(word in item.get("text", "") for item in tools[idx]["state"]["content"]):
             raise AssertionError("Нет подтверждения результата инструмента")
     if (count != int(expect_edit) or api(route + "/permission")["data"]
             or (project / "sample.txt").read_text(encoding="utf-8") != "revised\n"):
         raise AssertionError("Не совпадают ответы или результат правки")
     return count
+
+
+def check_boundaries(api, project):
+    # Отдельный сеанс для отрицательных запросов. Выполнения инструментов здесь нет.
+    session = api("/api/session", {"agent": "build", "location": {"directory": str(project)}})["data"]["id"]
+    route = f"/api/session/{session}/permission"
+    for names, effect in ((["sample.txt", "other.txt"], "ask"), (["sample.txt"], "ask"),
+                          (["AGENTS.md"], "deny"), (["sample.txt", "secret.env"], "deny")):
+        row = api(route, {"agent": "build", "action": "edit", "resources": names, "save": ["*"]})["data"]
+        if row["effect"] != effect:
+            raise AssertionError("Не подтверждена граница разрешения правки")
+        pending = api(route)["data"]
+        if effect == "ask":
+            if (len(pending) != 1 or pending[0]["id"] != row["id"] or pending[0].get("save")
+                    or pending[0]["resources"] != names):
+                raise AssertionError("Запрос изменился или можно сохранить широкое правило")
+            api(f"{route}/{row['id']}/reply", {"decision": "reject"})
+        if api(route)["data"]:
+            raise AssertionError("После отказа остался открытый запрос")
 
 
 def paired(binary, project, provider, plugin, ready, seed):
@@ -81,7 +100,17 @@ def paired(binary, project, provider, plugin, ready, seed):
                                 protected_read="deny", destructive="deny", outside="ask", mixed_resources="ask")
                     wait_for_agent(api, project, "legacy")
                     counts.append(perform(api, project, expect_edit=not use_profile and not saved))
+                    if use_profile:
+                        check_boundaries(api, project)
+            if counts != [int(not saved), 0]:
+                raise AssertionError("Изменилось число ответов для текущей пары")
+            if saved:
+                # После выключения экспериментального режима прежнее правило по-прежнему действует.
+                with private_server(binary, project, plain) as api:
+                    wait_for_agent(api, project, "legacy")
+                    require(measure(api, project, "paired_restored"), edit="allow",
+                            protected_read="deny", destructive="deny")
             print(json.dumps({"paired": "saved" if saved else "first", "tools_per_task": 5,
-                              "file_verified": True, "fixture_once_before": counts[0],
+                              "file_verified": True, "git_verified": True, "control_cases": 4, "fixture_once_before": counts[0],
                               "fixture_once_after": counts[1], "ui_cards": None, "human": None,
                               "interruptions": None, "deployment_authorized": False}), flush=True)
