@@ -32,6 +32,8 @@ def stage(project, plugin, package, env):
         (state / "manifest.json").write_text(json.dumps(empty_manifest()))
         _change(state, "add", str(project), ["git_read"])
         spec = reader.prepare(project)
+    if spec["digest"] != "b7f561caef1efd3b22363e0cc67f43fccc126a4dcffafd15ff9f27d69705ce42":
+        raise AssertionError("Не совпадают байты исполнителя")
     spec["pythonDigest"] = hashlib.sha256(Path(spec["python"]).read_bytes()).hexdigest()
     (package / "binding.js").write_text("export default " + json.dumps(spec) + "\n", encoding="utf-8")
     shutil.copyfile(plugin / "profile.js", package / "profile.js")

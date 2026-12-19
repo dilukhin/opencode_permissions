@@ -26,7 +26,10 @@ async function install(ctx, root) {
     return root === binding.workspace.requested_root && root === binding.workspace.resolved_root &&
       verified(python, pythonDigest, root) && verified(reader, readerHash, root)
   }
-  if (!valid()) throw Error(refused)
+  if (root !== binding.workspace.requested_root || root !== binding.workspace.resolved_root)
+    throw Error("Изменился рабочий каталог")
+  if (!verified(python, pythonDigest, root)) throw Error("Не подтверждён интерпретатор")
+  if (!verified(reader, readerHash, root)) throw Error("Не подтверждён модуль чтения Git")
   const env = {}
   for (const key of ["SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "XDG_STATE_HOME",
                      "LOCALAPPDATA", "TMP", "TEMP", "TMPDIR"]) {

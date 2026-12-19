@@ -29,9 +29,7 @@ function key(session, message, id) { return JSON.stringify([session, message, id
 
 // Второй режим собирается только доверенным запускателем. Параметры проекта его не включают.
 export function createProfile(installStatus) {
-  return {
-  id: "agent-toolchain.trusted-project-v2",
-  async setup(ctx) {
+  async function setup(ctx) {
     const {root, agent, preview} = ctx.options
     if (!versions.has(ctx.app.version) || !["linux", "win32"].includes(process.platform) ||
         typeof root !== "string" || typeof agent !== "string" || !agent ||
@@ -43,7 +41,7 @@ export function createProfile(installStatus) {
     }
     const calls = new Map()
     await ctx.tool.hook("execute.before", e => {
-      if (e.agent !== agent || e.codemode || e.automation) return
+      if (e.agent !== agent || e.codemode || (structured && e.automation)) return
       if (!["edit", "grep", "shell"].includes(e.tool) && !(structured && e.tool === "git_status")) return
       calls.set(key(e.sessionID, e.messageID, e.id), {tool: e.tool, input: structuredClone(e.input)})
     })
@@ -93,8 +91,8 @@ export function createProfile(installStatus) {
         e.effect = "deny"
       }
     })
-  },
   }
+  return {id: "agent-toolchain.trusted-project-v2", setup}
 }
 
 export default createProfile()
