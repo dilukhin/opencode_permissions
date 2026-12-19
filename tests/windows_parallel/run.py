@@ -121,6 +121,33 @@ def setup(root, account, name, mode):
     return exe.stat().st_size
 
 
+def evaluate(events, mode):
+    # Отличаем завершённое измерение с отказом от ошибки самого стенда.
+    rows = {e["slot"]: e for e in events if "rc" in e}
+    removed = {e["slot"] for e in events if e.get("remove_profile") == 0}
+    complete = (set(rows) == set(SLOTS) and all(e["active"] == 0 and e["start"] for e in rows.values())
+                and not any("failure" in e for e in events)
+                and (mode != "container" or removed == set(SLOTS)))
+    match = True
+    for key in ("left", "right", "first", "second"):
+        tests = rows.get(key, {}).get("checks", {})
+        shared = key in ("first", "second")
+        required = {"secret", "channel", "history", "always", "result", "write", "tree", "git",
+                    "process", "handles", "stop", "dacl"}
+        if not shared:
+            required.add("link")
+        complete &= set(tests) == required
+        match &= all(value == int(mode == "control" or shared and name in ("tree", "git"))
+                     for name, value in tests.items())
+    functional = events[-1].get("functional") is True
+    print("MEASURE", json.dumps(dict(observed=complete, expected_access=match, jobs=functional,
+                                    deployment=False, mode=mode)), flush=True)
+    if mode == "control":
+        return complete and match and functional
+    # Отказы фиксируются, а допуск к рабочему режиму у стенда отсутствует.
+    return complete and events[-1].get("finished") is True
+
+
 def main(mode):
     if (os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
             or mode not in ("control", "container", "restricted") or C.sizeof(C.c_void_p) != 8):
@@ -146,6 +173,7 @@ def main(mode):
             run(sc, "start", name)
             log = root / "control/events"
             seen = 0
+            events = []
             end = time.monotonic() + 430
             while time.monotonic() < end:
                 if log.exists():
@@ -158,8 +186,9 @@ def main(mode):
                             raise ValueError("Формат отчёта")
                         event = json.loads(line)
                         print("PAIR", json.dumps(event), flush=True)
+                        events.append(event)
                         if "finished" in event:
-                            return 0 if event["finished"] is True else 1
+                            return 0 if evaluate(events, mode) else 1
                     seen = len(lines)
                 time.sleep(.25)
             raise TimeoutError("Не получен итог службы")

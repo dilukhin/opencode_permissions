@@ -182,7 +182,7 @@ def terminal(stack, key):
                     emit(slot=key, client_line=int(line), client_code=int(code))
                 for module in re.findall(rb"(?:loading |import |named .)([A-Za-z_]{2,28})", block):
                     emit(slot=key, module=module.decode())
-                for mark in ("PermissionError", "FileNotFoundError", "ModuleNotFoundError", "ImportError",
+                for mark in ("SOCKS5 preflight failed", "proxy bridge could not start", "PermissionError", "FileNotFoundError", "ModuleNotFoundError", "ImportError",
                              "OSError", "Access is denied", "DLL load failed", "Fatal Python error", "Traceback", "RuntimeError", "KeyError",
                              "ValueError", "CLIENT_"):
                     if mark.encode() in block:
@@ -295,7 +295,7 @@ def launch_one(stack, key):
         checked(update(attrs, 0, 0x20009, C.byref(caps), C.sizeof(caps), None, None))
     if MODE == "restricted":
         src = handle()
-        checked(open_process_token(current_process(), 0xB, C.byref(src)))
+        checked(open_process_token(current_process(), 0x8B, C.byref(src)))
         stack.callback(release, src)
         # Проверяем совместимость с системными объектами. Эти группы не дают доступа к дереву опыта.
         info = C.create_string_buffer(1024)
@@ -311,7 +311,11 @@ def launch_one(stack, key):
             checked(convert(value, C.byref(sid)))
             stack.callback(local_free, sid)
             entries[i] = Entry(sid, 0)
-        checked(restrict(src, 1, 0, None, 0, None, 5, entries, C.byref(token)))
+        limited = handle()
+        checked(restrict(src, 1, 0, None, 0, None, 5, entries, C.byref(limited)))
+        stack.callback(release, limited)
+        duplicate = api(A, "DuplicateTokenEx", W.BOOL, handle, dword, ptr, C.c_int, C.c_int, ptr)
+        checked(duplicate(limited, 0x8B, None, 2, 1, C.byref(token)))
         stack.callback(release, token)
         token_acl(token, IDS[key])
     job = job_new(None, None)

@@ -102,6 +102,11 @@ def client():
                                  (p.stdout.strip() == b"42" if label == "python" else
                                   b"fixture" in p.stdout and b"common.txt" in p.stdout))
             details[label + "_rc"] = p.returncode
+            if label == "git" and p.returncode:
+                cases = (b"dubious ownership", b"permission denied", b"access is denied", b"not a git repository",
+                         b"could not", b"cannot", b"unable", b"invalid")
+                details["git_error"] = next((index for index, key in enumerate(cases, 1)
+                                             if key in p.stderr.lower()), 0)
         except OSError as exc:
             details[label] = -exc.winerror
     try:
@@ -162,6 +167,12 @@ def client():
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), SocksFixture) as server:
         server.checked = threading.Event()
         os.environ["AGENT_TOOLCHAIN_SOCKS_PORT"] = str(server.server_address[1])
+        try:
+            with socket.create_connection(server.server_address, timeout=3):
+                details["loopback"] = 1
+        except OSError as exc:
+            details["loopback"] = -int(exc.winerror or exc.errno)
+        (DATA / "tools").write_text(json.dumps(details))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
