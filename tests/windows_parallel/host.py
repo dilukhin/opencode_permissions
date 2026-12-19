@@ -24,8 +24,11 @@ U = C.WinDLL("userenv", use_last_error=True)
 LIMIT = 65536
 
 
+EVENT_LOCK = threading.Lock()
+
+
 def emit(**event):
-    with LOG.open("ab") as out:
+    with EVENT_LOCK, LOG.open("ab") as out:
         out.write((json.dumps(event) + "\n").encode("ascii"))
 
 
@@ -207,6 +210,38 @@ def environment(key):
     return C.create_unicode_buffer("\0".join(sorted((f"{k}={v}" for k, v in env.items()), key=str.upper)) + "\0\0")
 
 
+def desktop(stack, key):
+    # Отдельная неинтерактивная оконная станция. Рабочий стол владельца не затрагивается.
+    user = C.WinDLL("user32", use_last_error=True)
+    station = api(user, "CreateWindowStationW", handle, W.LPCWSTR, dword, dword, ptr)
+    create_desk = api(user, "CreateDesktopW", handle, W.LPCWSTR, ptr, ptr, dword, dword, ptr)
+    current = api(user, "GetProcessWindowStation", handle)
+    attach = api(user, "SetProcessWindowStation", W.BOOL, handle)
+    name = PACKAGES[key]
+    sd = ptr()
+    acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{current_sid()})(A;;GA;;;{IDS[key]})S:(ML;;NW;;;LW)"
+    checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
+    try:
+        attrs = channel.SecurityAttributes(C.sizeof(channel.SecurityAttributes), sd, False)
+        original = current()
+        checked(original)
+        ws = station(name, 0, 0x10000000, C.byref(attrs))
+        checked(ws)
+        stack.callback(api(user, "CloseWindowStation", W.BOOL, handle), ws)
+        checked(attach(ws))
+        try:
+            desk = create_desk("Fixture", None, None, 0, 0x10000000, C.byref(attrs))
+            checked(desk)
+            stack.callback(api(user, "CloseDesktop", W.BOOL, handle), desk)
+        finally:
+            checked(attach(original))
+    finally:
+        local_free(sd)
+    return C.create_unicode_buffer(name + "\\Fixture")
+
+
+
+
 def launch_one(stack, key):
     hp = terminal(stack, key)
     n = size()
@@ -249,6 +284,8 @@ def launch_one(stack, key):
     checked(job_set(job, 9, C.byref(limits), C.sizeof(limits)))
     si, proc = Startup(), Process()
     si.cb, si.attributes = C.sizeof(si), C.addressof(attrs)
+    station = desktop(stack, key)
+    si.desktop = C.addressof(station)
     args = [sys.executable, "-I", "-B", "-S", str(ROOT / "tools/client.py")]
     line = C.create_unicode_buffer(subprocess.list2cmdline(args))
     argv = (sys.executable, line, None, None, False, 0x80404, environment(key), str(ROOT / PROJECTS[key]),
