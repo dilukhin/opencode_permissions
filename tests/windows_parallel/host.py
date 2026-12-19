@@ -146,7 +146,7 @@ def verify(process, mode, expected):
         if mode == "restricted":
             checked(token_info(token, 11, buf, len(buf), C.byref(length)))
             count = dword.from_buffer(buf).value
-            if count != 2 or expected not in {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}:
+            if count != 4 or expected not in {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}:
                 raise ValueError("restriction")
     finally:
         release(token)
@@ -175,8 +175,10 @@ def terminal(stack, key):
                 # Только категории ошибок, без содержимого терминала.
                 for line, code in re.findall(rb"CLIENT_ [a-zA-Z]+ ([0-9]{1,5}) ([0-9]{1,8})", block):
                     emit(slot=key, client_line=int(line), client_code=int(code))
+                for module in re.findall(rb"(?:loading |import |named .)([A-Za-z_]{2,28})", block):
+                    emit(slot=key, module=module.decode())
                 for mark in ("PermissionError", "FileNotFoundError", "ModuleNotFoundError", "ImportError",
-                             "OSError", "Fatal Python error", "Traceback", "RuntimeError", "KeyError",
+                             "OSError", "Access is denied", "DLL load failed", "Fatal Python error", "Traceback", "RuntimeError", "KeyError",
                              "ValueError", "CLIENT_"):
                     if mark.encode() in block:
                         emit(slot=key, console=mark.replace(" ", "_"))
@@ -228,14 +230,14 @@ def launch_one(stack, key):
         src = handle()
         checked(open_process_token(current_process(), 0xB, C.byref(src)))
         stack.callback(release, src)
-        # Второй SID для чтения системных библиотек. У дерева опыта нет ACE группы Users.
-        entries = (Entry * 2)()
-        for i, value in enumerate((IDS[key], "S-1-5-32-545")):
+        # Проверяем совместимость с системными объектами. Эти группы не дают доступа к дереву опыта.
+        entries = (Entry * 4)()
+        for i, value in enumerate((IDS[key], "S-1-5-32-545", "S-1-5-12", "S-1-1-0")):
             sid = ptr()
             checked(convert(value, C.byref(sid)))
             stack.callback(local_free, sid)
             entries[i] = Entry(sid, 0)
-        checked(restrict(src, 1, 0, None, 0, None, 2, entries, C.byref(token)))
+        checked(restrict(src, 1, 0, None, 0, None, 4, entries, C.byref(token)))
         stack.callback(release, token)
     job = job_new(None, None)
     checked(job)
@@ -289,7 +291,7 @@ def report(k, p, job):
     code = dword()
     checked(result(p.process, C.byref(code)))
     row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "success")}
-    for name in ("checks", "tools", "error"):
+    for name in ("checks", "tools", "error", "imports"):
         if (folder / name).is_file():
             row[name] = json.loads((folder / name).read_bytes())
     row["disk_kib"] = sum(f.stat().st_size for f in folder.rglob("*")

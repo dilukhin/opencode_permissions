@@ -1,12 +1,18 @@
 """Одна проверка только на искусственных данных в ConPTY."""
 import time
+import os
+from pathlib import Path
+EARLY = Path(os.environ["PAIR_HOME"]) / "data/imports"
+EARLY.write_text("1")
 import ctypes as C
 from ctypes import wintypes as W
+EARLY.write_text("2")
 import os
 import json
 from pathlib import Path
 import socket
 import socketserver
+EARLY.write_text("3")
 import subprocess
 import sys
 import threading
