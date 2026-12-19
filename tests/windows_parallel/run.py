@@ -163,9 +163,12 @@ def evaluate(events, mode):
             match &= row.get("tools", {}).get("git_found") == 1
         if mode in ("control_server", "restricted_server"):
             observation = row.get("session_probe", {})
-            complete &= set(observation) == {"saved", "plain", "repo", "plain_deleted", "repo_deleted"}
+            complete &= set(observation) == {"saved", "plain", "repo", "plain_deleted", "repo_deleted",
+                                             "plain_saved", "repo_saved", "work"}
+            complete &= observation.get("work") in ("verified", "incomplete", "http_500", "not_started")
             if mode == "control_server":
-                complete &= all(code == 200 for code in observation.values())
+                complete &= observation.get("work") == "verified"
+                complete &= all(code == 200 for key, code in observation.items() if key != "work")
         native = row.get("native", {})
         complete &= set(native) == {"read", "handles", "stop", "dacl"}
         own = key in ("one", "again")

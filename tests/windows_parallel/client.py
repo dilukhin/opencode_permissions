@@ -87,19 +87,24 @@ def check_peer():
     (DATA / "checks").write_text(json.dumps(result))
 
 
-def session_probe(api):
-    """Два новых корня с одинаковыми правами. Модель и инструменты не вызываются."""
+def session_probe(api, fixture, sample):
+    """Два новых корня с одинаковыми правами. В обычной папке проверяем и полезный результат."""
     from urllib.error import HTTPError
+    from urllib.parse import urlencode
 
-    result = {}
-    try:
-        require(isinstance(api("/api/permission/saved", timeout=5)["data"], list), 43)
-        result["saved"] = 200
-    except HTTPError as exc:
-        result["saved"] = exc.code
+    def saved(folder):
+        suffix = "?" + urlencode({"location[directory]": str(folder)}) if folder else ""
+        try:
+            require(isinstance(api("/api/permission/saved" + suffix, timeout=5)["data"], list), 43)
+            return 200
+        except HTTPError as exc:
+            return exc.code
+
+    result = {"saved": saved(None), "work": "not_started"}
     for name in ("plain", "repo"):
         folder = DATA / name
         require(folder.is_dir() and (folder / ".git").is_dir() == (name == "repo"), 44)
+        result[name + "_saved"] = saved(folder)
         result[name + "_deleted"] = None
         try:
             sid = api("/api/session", {"agent": "build",
@@ -110,7 +115,41 @@ def session_probe(api):
             result[name] = exc.code
             continue
         require(isinstance(sid, str) and sid.startswith("ses_") and sid.replace("_", "").replace("-", "").isalnum(), 45)
-        api("/api/session/" + sid, method="DELETE", timeout=6)
+        route = "/api/session/" + sid
+        if name == "plain":
+            target = folder / sample.name
+            with target.open("xb") as stream:
+                stream.write(b"sample\n")
+            original = fixture.CALLS
+            # Независимая последовательность без обращения к каналу зарегистрированного проекта.
+            fixture.CALLS = original.copy()
+            try:
+                api(route + "/prompt", {"text": "Check the sample"}, timeout=6)
+                deadline = time.monotonic() + 22
+                result["work"] = "timeout"
+                while time.monotonic() < deadline:
+                    require(not api(route + "/permission", timeout=5)["data"], 46)
+                    messages = api(route + "/message?order=asc", timeout=5)["data"]
+                    idle = [m for m in messages if m["type"] == "idle"]
+                    if idle:
+                        parts = [p for m in messages if m["type"] == "assistant"
+                                 for p in m["content"] if p["type"] == "tool"]
+                        result["work"] = "incomplete"
+                        if (idle[-1]["outcome"] == "succeeded"
+                                and [p["name"] for p in parts] == ["read", "edit", "read"]
+                                and all(p["state"]["status"] == "completed" for p in parts)
+                                and all(any(word in c.get("text", "") for c in parts[i]["state"]["content"])
+                                        for i, word in ((0, "sample"), (2, "revised")))
+                                and target.read_text(encoding="utf-8") == "revised\n"):
+                            result["work"] = "verified"
+                        break
+                    time.sleep(.15)
+            except HTTPError as exc:
+                result["work"] = "http_" + str(exc.code)
+            finally:
+                fixture.CALLS = original
+            require(sample.read_text(encoding="utf-8") == "sample\n", 47)
+        api(route, method="DELETE", timeout=6)
         result[name + "_deleted"] = 200
     (DATA / "session_probe").write_text(json.dumps(result))
 
@@ -350,7 +389,7 @@ def client():
                                         "model": {"providerID": "fixture", "id": "fixture"},
                                         "location": {"directory": str(WORK)}})["data"]["id"]
                                 finally:
-                                    session_probe(api)
+                                    session_probe(api, fixture, sample)
                                 route = "/api/session/" + session
                                 api(route + "/prompt", {"text": "Check the sample"})
                                 deadline = time.monotonic() + 90
