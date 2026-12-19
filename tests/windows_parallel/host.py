@@ -206,6 +206,8 @@ def environment(key):
                OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
                GIT_CONFIG_GLOBAL=ROOT / "tools/gitconfig", GIT_OPTIONAL_LOCKS="0",
                AGENT_TOOLCHAIN_DATA_DIR=data / "toolchain")
+    if PRIVATE_SERVER:
+        env["PAIR_PRIVATE_SERVER"] = "1"
     if PRINT_LOGS:
         # Только в отдельном сравнительном задании. Сырые сообщения терминала не выводим.
         env["OPENCODE_PRINT_LOGS"] = "1"
@@ -545,12 +547,13 @@ if __name__ == "__main__":
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
         PRINT_LOGS = MODE == "restricted_log"
-        if PRINT_LOGS:
+        PRIVATE_SERVER = MODE == "restricted_server"
+        if PRINT_LOGS or PRIVATE_SERVER:
             MODE = "restricted"
         if (roots_ok([ROOT / "alpha", ROOT / "alpha/.git"])
                 or roots_ok([ROOT / "alpha", ROOT / "alpha"])):
             raise ValueError("overlap")
-        emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS)
+        emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER)
         passed = True
         for keys in [("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]:
             try:

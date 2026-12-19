@@ -167,6 +167,9 @@ def client():
     task = ["run", "--model", "fixture/fixture", "Check the sample"]
     probe = subprocess.list2cmdline([str(BIN), "--version"])
     command = subprocess.list2cmdline([str(BIN), "--standalone", *task])
+    private = os.getenv("PAIR_PRIVATE_SERVER") == "1"
+    if private:
+        command = subprocess.list2cmdline([str(BIN), "serve", "--stdio", "--hostname", "127.0.0.1", "--port", "0"])
     launches = []
 
     def check_native():
@@ -257,7 +260,36 @@ def client():
                 config.write_text(json.dumps({"provider": provider, "permission": {
                     "*": "deny", "read": {sample.name: "allow"}, "edit": {sample.name: "allow"}
                 }}), encoding="utf-8")
-                code = proxy_tools.launch("opencode", task, guarded=True)
+                if private:
+                    # Штатный проверочный сервер обёртки. Запуск из Python отделяет
+                    # создание сервера от внутреннего запуска процесса самим OpenCode.
+                    from setup_inventory import guarded_opencode_target
+                    from setup_project_preview import server
+                    _, entry = guarded_opencode_target()
+                    with proxy_tools.project_probe_environment() as env:
+                        version = proxy_tools.run([*entry, "--version"], env=env, timeout=12)
+                        require(version.returncode == 0 and version.stdout.strip() == "2.4.6", 37)
+                        with server(entry, WORK, env) as api:
+                            session = api("/api/session", {"agent": "build",
+                                "model": {"providerID": "fixture", "id": "fixture"},
+                                "location": {"directory": str(WORK)}})["data"]["id"]
+                            route = "/api/session/" + session
+                            api(route + "/prompt", {"text": "Check the sample"})
+                            deadline = time.monotonic() + 90
+                            while time.monotonic() < deadline:
+                                require(not api(route + "/permission")["data"], 38)
+                                messages = api(route + "/message?order=asc")["data"]
+                                if any(m["type"] == "idle" for m in messages):
+                                    break
+                                time.sleep(.15)
+                            parts = [p for m in messages if m["type"] == "assistant"
+                                     for p in m["content"] if p["type"] == "tool"]
+                            require([p["name"] for p in parts] == ["read", "edit", "read"]
+                                    and all(p["state"]["status"] == "completed" for p in parts), 39)
+                            require(any("revised" in c.get("text", "") for c in parts[-1]["state"]["content"]), 40)
+                    code = 0
+                else:
+                    code = proxy_tools.launch("opencode", task, guarded=True)
                 (DATA / "wrapper").write_text(json.dumps([code, len(launches)]))
                 if code and not (DATA / "ready").exists() and details["ctypes"]:
                     # Дополнительная проверка канала клиента после отказа приложения.

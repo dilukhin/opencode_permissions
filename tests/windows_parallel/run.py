@@ -182,7 +182,7 @@ def evaluate(events, mode):
 
 def main(mode):
     if (os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
-            or mode not in ("control", "container", "restricted", "restricted_log") or C.sizeof(C.c_void_p) != 8):
+            or mode not in ("control", "container", "restricted", "restricted_log", "restricted_server") or C.sizeof(C.c_void_p) != 8):
         raise SystemExit(2)
     system = Path(os.environ["SystemRoot"])
     sc = system / "System32/sc.exe"
