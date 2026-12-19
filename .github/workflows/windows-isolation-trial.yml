@@ -1,0 +1,199 @@
+name: Windows isolation trial
+on:
+  pull_request:
+    paths:
+      - 'tests/windows_probe/**'
+      - 'tests/test_measure_trial.py'
+      - 'tests/test_profile_cycle.py'
+      - '.github/workflows/windows-isolation-trial.yml'
+      - 'tests/yc59_windows/isolation_trial.py'
+      - 'tests/yc59_windows/trial_resources.py'
+      - 'tests/yc59_windows/service_exchange.py'
+      - 'tests/yc59_windows/owner_choice.py'
+      - 'tests/yc59_windows/owner_preflight.py'
+      - 'tests/test_service_exchange.py'
+      - 'tests/test_owner_preflight.py'
+      - 'tests/yc59_windows/console_trial.py'
+      - 'tests/yc59_windows/relay_neighbor.py'
+      - 'tools/windows_owner_pipe.py'
+      - 'tests/yc59_windows/pipe_transport.py'
+      - 'tests/yc59_windows/windows_account.py'
+      - 'tools/windows_owner_boundary.py'
+      - 'runtime/approval_owner/ledger.py'
+      - 'tests/yc59_windows/IsolationFixture.cs'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [service, container, local, console, console-reject]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Получить проверяемый код обёртки
+        if: matrix.trial == 'console' || matrix.trial == 'console-reject'
+        uses: actions/checkout@v6
+        with:
+          repository: dilukhin/agent-toolchain
+          ref: a8848a002594e4d83932f3bf2bd47f1ee1603112
+          path: downstream
+          persist-credentials: false
+      - name: Получить тестовый daemon без подключения по SSH
+        if: matrix.trial == 'console' || matrix.trial == 'console-reject'
+        uses: actions/checkout@v6
+        with:
+          repository: dilukhin/ssh_relay
+          ref: 27e8e8d03d2d3b1d196223a90494324e912dedb3
+          path: relay
+          persist-credentials: false
+      - name: Сверить архив OpenCode 2.4.6
+        if: matrix.trial == 'console' || matrix.trial == 'console-reject'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'opencode.zip'
+          Invoke-WebRequest 'https://github.com/anomalyco/opencode/releases/download/v2.4.6/opencode-windows-x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad') { throw 'Неверная сумма архива' }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'console-bin')
+      - name: Проверить идентичность в одноразовой Windows
+        run: python tests/yc59_windows/isolation_trial.py ${{ matrix.trial }}
+
+  deferred:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Проверить удаление только нового выгруженного профиля и запрет повтора
+        # Windows PowerShell 5.1 читает временный файл без BOM в системной кодировке. В блоке только ASCII.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'deferred_runner_required' }
+          $tag = 'RelayMeasure' + [Guid]::NewGuid().ToString('N').Substring(0,24)
+          $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $tag
+          if (Test-Path -LiteralPath $base) { throw 'deferred_directory_exists' }
+          $acl = [Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+          $dir = [IO.Directory]::CreateDirectory($base, $acl)
+          if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'deferred_reparse_point' }
+          $exe = Join-Path $base 'Fixture.exe'
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          & $csc /nologo /noconfig /platform:x64 /define:DISPOSABLE_PROFILE /main:DeferredFixture /reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll "/out:$exe" .\tests\windows_probe\RelayMeasure.cs .\tests\windows_probe\DeferredFixture.cs
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_build_failed' }
+          & $exe prepare
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_prepare_failed' }
+          & $exe resume
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_resume_failed' }
+          & $exe resume
+          $replay = $LASTEXITCODE
+          if ($replay -ne 23) { throw 'deferred_replay_accepted' }
+          & $exe verify
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_absence_unverified' }
+          [IO.File]::Delete((Join-Path $base 'spent.dat'))
+          [IO.File]::Delete($exe)
+          [IO.Directory]::Delete($base, $false)
+          Write-Output 'replay_refused=1'
+
+  cycle-finish:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Проверить второй этап с моделью предыдущей загрузки и выгруженным профилем
+        # Windows PowerShell 5.1 читает временный файл без BOM в системной кодировке. В блоке только ASCII.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'deferred_runner_required' }
+          $tag = 'RelayMeasure' + [Guid]::NewGuid().ToString('N').Substring(0,24)
+          $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) $tag
+          if (Test-Path -LiteralPath $base) { throw 'deferred_directory_exists' }
+          $acl = [Security.AccessControl.DirectorySecurity]::new()
+          $acl.SetSecurityDescriptorSddlForm('D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)')
+          $dir = [IO.Directory]::CreateDirectory($base, $acl)
+          if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'deferred_reparse_point' }
+          $exe = Join-Path $base 'Fixture.exe'
+          $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+          & $csc /nologo /noconfig /platform:x64 "/define:DISPOSABLE_PROFILE,RELAY_CYCLE" /main:CiCycle /reference:System.Management.dll /reference:System.dll /reference:System.Core.dll /reference:System.ServiceProcess.dll "/out:$exe" .\tests\windows_probe\RelayMeasure.cs .\tests\windows_probe\DeferredFixture.cs .\tests\windows_probe\lifecycle\Cycle.cs .\tests\windows_probe\lifecycle\CiCycle.cs
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_build_failed' }
+          & $exe seal
+          if ($LASTEXITCODE -ne 0) { throw 'deferred_prepare_failed' }
+          $result = @(& $exe finish)
+          if ($LASTEXITCODE -ne 0 -or ($result -join ',') -cne 'reboot=1,unloaded=1,matched=1,deleted=1,absent=1') { throw 'deferred_resume_failed' }
+          Write-Output $result
+          $repeat = @(& $exe finish)
+          if ($LASTEXITCODE -ne 15 -or ($repeat -join ',') -cne 'stage=61,error=-2146233079') { throw 'deferred_replay_accepted' }
+          $check = @(& $exe verify)
+          if ($LASTEXITCODE -ne 0 -or ($check -join ',') -cne 'verified=1') { throw 'deferred_absence_unverified' }
+          Write-Output $check
+          [IO.File]::Delete((Join-Path $base 'profile.dat'))
+          [IO.File]::Delete((Join-Path $base 'users.flag'))
+          [IO.File]::Delete($exe)
+          [IO.Directory]::Delete($base, $false)
+          Write-Output 'replay_refused=1'
+
+  cycle-begin:
+    runs-on: windows-2022
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Проверить комплект, запуск и отказ до перезагрузки
+        shell: pwsh
+        run: |
+          python -I -B -S tests/windows_probe/lifecycle/ci.py
+
+  measure:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fault, short]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Проверить службу и независимо установить состояние профиля
+        run: python -I -B -S tests/windows_probe/ci_measure.py ${{ matrix.scenario }}
+
+  cleanup-acceptance:
+    if: always()
+    needs: [measure, deferred, cycle-begin, cycle-finish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Проверить все обязательные сценарии очистки
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        shell: python
+        run: |
+          import json, os
+          results = {k: v["result"] for k, v in json.loads(os.environ["RESULTS"]).items()}
+          print(results)
+          required = {"measure", "deferred", "cycle-begin", "cycle-finish"}
+          if results != dict.fromkeys(required, "success"):
+              raise SystemExit("Отложенная очистка не подтверждена")
+          print("Проверены этапы очистки на одноразовых машинах с имитацией смены загрузки.")

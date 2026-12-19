@@ -92,18 +92,56 @@ def current_sid():
         close(token)
 
 
-def peer_principal(pipe):
+def token_observation(token):
+    """Только признаки прав. Ошибка чтения не равна штатному отказу."""
+    def scalar(kind):
+        value, length = W.DWORD(), W.DWORD()
+        checked(token_info(token, kind, C.byref(value), C.sizeof(value), C.byref(length)))
+        if length.value != C.sizeof(value):
+            raise ValueError("TOKEN_SIZE")
+        return value.value
+
+    data, length = C.create_string_buffer(256), W.DWORD()
+    checked(token_info(token, 25, data, C.sizeof(data), C.byref(length)))
+    sid = W.LPWSTR()
+    checked(sid_string(C.cast(data, C.POINTER(C.c_void_p))[0], C.byref(sid)))
+    try:
+        integrity = int(sid.value.rsplit("-", 1)[1])
+    finally:
+        local_free(C.cast(sid, C.c_void_p))
+    try:
+        boundary.require_standard_agent_token(token)
+    except boundary.BoundaryError as error:
+        if str(error) != "STANDARD_AGENT_TOKEN_REQUIRED":
+            raise
+        standard = False
+    else:
+        standard = True
+    return {"standard": standard, "integrity": integrity, "elevated": bool(scalar(20)),
+            "default_elevation_type": scalar(18) == 1}
+
+
+def peer_principal(pipe, *, observations=None):
     # Must follow successful ReadFile: Windows authenticates the LAST READ message.
-    checked(impersonate(pipe))
     token = W.HANDLE()
     try:
-        checked(open_thread_token(current_thread(), 8, True, C.byref(token)))
-        return boundary.from_token(token)
+        checked(impersonate(pipe))
+        try:
+            checked(open_thread_token(current_thread(), 8, True, C.byref(token)))
+        finally:
+            # Как в tools/windows_owner_pipe.py, запросы к службе безопасности
+            # выполняет сервер. Дескриптор по-прежнему указывает на клиента.
+            if not revert():
+                os._exit(70)
+        principal = boundary.from_token(token)
+        # Только для одноразового опыта. Маркер доступа не покидает эту функцию.
+        # Наблюдение не участвует в принятии решения и не заменяет admit.
+        if observations is not None:
+            observations.append(token_observation(token))
+        return principal
     finally:
         if token:
             close(token)
-        if not revert():
-            os._exit(70)  # Never continue in a client's security context.
 
 
 def peer_sid(pipe):
@@ -153,13 +191,14 @@ def call(address, request, expected_pid):
 class Server:
     def __init__(self, core, owner_sid, agent_sid, policy, host, prefix, *, ttl=60,
                  canonicalizer=None, consume_check=None, consume_handler=None,
-                 require_separate_sessions=True):
+                 require_separate_sessions=True, token_observations=None):
         self.core = core
         self.owner = boundary.current()
         if self.owner.sid != owner_sid:
             raise boundary.BoundaryError("OWNER_TOKEN_MISMATCH")
         self.agent_sid, self.require_separate_sessions = agent_sid, require_separate_sessions
         self.origins = {}
+        self.token_observations = token_observations
         hooks = {} if canonicalizer is None else {"canonicalizer": canonicalizer}
         self.ledger = core.Ledger(owner_sid, [agent_sid], policy, host, ttl=ttl,
                                   consume_check=consume_check, **hooks)
@@ -194,7 +233,9 @@ class Server:
                     raise C.WinError(C.get_last_error())
                 try:
                     raw = receive(handle)
-                    peer = peer_principal(handle)
+                    peer = peer_principal(
+                        handle, observations=self.token_observations if channel == "agent" else None
+                    )
                     sid = peer.sid
                     if channel == "agent" and self.require_separate_sessions:
                         boundary.admit(self.owner, peer, self.agent_sid)
