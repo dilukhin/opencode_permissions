@@ -1,0 +1,26 @@
+name: Linux dialog trial
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/linux-dialog.yml'
+      - 'tests/linux_dialog/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dialog:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Проверить временные каталоги и решения
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if ! test -x /usr/bin/bwrap; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y --no-install-recommends bubblewrap
+          fi
+          /usr/bin/python3 -I -B -S tests/linux_dialog/check_ci.py
