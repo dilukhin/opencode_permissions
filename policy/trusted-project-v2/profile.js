@@ -27,16 +27,24 @@ function ordinaryFile(root, name) {
 
 function key(session, message, id) { return JSON.stringify([session, message, id]) }
 
-export default {
+// Второй режим собирается только доверенным запускателем. Параметры проекта его не включают.
+export function createProfile(installStatus) {
+  return {
   id: "agent-toolchain.trusted-project-v2",
   async setup(ctx) {
     const {root, agent, preview} = ctx.options
     if (!versions.has(ctx.app.version) || !["linux", "win32"].includes(process.platform) ||
         typeof root !== "string" || typeof agent !== "string" || !agent ||
         path.relative(root, ctx.location.directory) || path.relative(root, ctx.location.project.directory)) return
+    const structured = Boolean(installStatus)
+    if (structured) {
+      if (agent !== "build" || ctx.app.version !== "2.4.6" || preview) throw Error("Несовместимый профиль Git")
+      await installStatus(ctx, root)
+    }
     const calls = new Map()
     await ctx.tool.hook("execute.before", e => {
-      if (e.agent !== agent || e.codemode || !["edit", "grep", "shell"].includes(e.tool)) return
+      if (e.agent !== agent || e.codemode || e.automation) return
+      if (!["edit", "grep", "shell"].includes(e.tool) && !(structured && e.tool === "git_status")) return
       calls.set(key(e.sessionID, e.messageID, e.id), {tool: e.tool, input: structuredClone(e.input)})
     })
     await ctx.tool.hook("execute.after", e => { calls.delete(key(e.sessionID, e.messageID, e.id)) })
@@ -53,6 +61,15 @@ export default {
       }
       if (e.action === "shell") {
         if (e.resources.some(resource => destructive.test(resource))) { e.effect = "deny"; return }
+        if (structured) {
+          // Только собственный запрос инструмента сохраняет исходное решение, включая ask.
+          const active = e.source && call?.tool === "git_status" && !e.metadata?.reason
+          const mode = call?.input?.mode
+          const command = mode === "branch" ? "git status --short --branch" : "git status --short"
+          if (!(active && ["branch", "short"].includes(mode) && only === command &&
+                Object.keys(call.input).length === 1)) e.effect = "ask"
+          return
+        }
         const raw = call?.input
         e.effect = call?.tool === "shell" && raw?.command === "git status --short" &&
           !raw.workdir && !raw.background && only === raw.command && !e.metadata?.reason ? "allow" : "ask"
@@ -77,4 +94,7 @@ export default {
       }
     })
   },
+  }
 }
+
+export default createProfile()
