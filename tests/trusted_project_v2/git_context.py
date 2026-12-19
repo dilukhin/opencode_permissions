@@ -47,6 +47,20 @@ def snapshot(project, executable):
             identity(executable))
 
 
+def check_events(data):
+    # Поток Trace2 остаётся в памяти. Не включаем строки событий в диагностику.
+    try:
+        events = [json.loads(line) for line in data.splitlines()]
+        names = [e["event"] for e in events]
+        commands = [e["name"] for e in events if e["event"] == "cmd_name"]
+        exits = [e["code"] for e in events if e["event"] == "exit"]
+    except (ValueError, KeyError, TypeError):
+        raise AssertionError("Не удалось проверить события Git") from None
+    if (names.count("start") != 1 or commands != ["status"] or exits != [0]
+            or set(names) & {"child_start", "child_exit", "exec", "error", "alias"}):
+        raise AssertionError("Не подтверждён одиночный status без внешних вызовов")
+
+
 def status(project, executable, reference, env, *, decision, operation):
     options = {"short": (), "branch": ("--branch",)}
     if decision != "allow" or operation not in options:
@@ -65,7 +79,7 @@ def status(project, executable, reference, env, *, decision, operation):
                                  "TMPDIR", "XDG_CONFIG_HOME") if k in env}
     clean.update(PATH=str(executable.parent), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                  GIT_ATTR_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_DIR=str(project / ".git"),
-                 GIT_WORK_TREE=str(project), LC_ALL="C")
+                 GIT_WORK_TREE=str(project), LC_ALL="C", GIT_TRACE2_EVENT="2")
     # Не используем сохранённый результат lookup. Отзыв до повторного чтения должен сработать.
     if not permitted(project):
         return None
@@ -73,12 +87,19 @@ def status(project, executable, reference, env, *, decision, operation):
         [str(executable), "--no-pager", "--no-optional-locks", "status", "--short", *options[operation]],
         cwd=project, env=clean, shell=False, stdin=subprocess.DEVNULL, capture_output=True,
         timeout=15, check=True)
-    if result.stderr:
-        raise AssertionError("Неожиданная диагностика Git")
+    check_events(result.stderr)
     return result.stdout.splitlines()
 
 
 def exercise_context(project, git, plain):
+    probe = b'{"event":"start"}\n{"event":"cmd_name","name":"status"}\n{"event":"exit","code":0}\n'
+    check_events(probe)
+    for invalid in (b"", b"?", probe + b'{"event":"child_start"}', probe + b'{"event":"exec"}'):
+        try:
+            check_events(invalid)
+        except AssertionError:
+            continue
+        raise AssertionError("Не отклонён неполный или посторонний вызов")
     # Только в испытании подставляем системные каталоги новой пустой установки.
     with patch.dict(os.environ, {k: plain[k] for k in ("XDG_STATE_HOME", "LOCALAPPDATA")}):
         state = canonical_state_dir()
@@ -176,4 +197,4 @@ def exercise_registry(project, git, plain, state):
         raise AssertionError("Доверие сохранилось после отзыва")
     print(json.dumps({"fixed_git_calls": 2, "revocation_checked": True, "replacement_blocked": True,
                       "blocked_before_launch": blocked,
-                      "index_unchanged": True, "deployment_authorized": False}), flush=True)
+                      "trace2_child_starts": 0, "index_unchanged": True, "deployment_authorized": False}), flush=True)
