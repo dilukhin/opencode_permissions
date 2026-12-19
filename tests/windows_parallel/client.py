@@ -2,24 +2,8 @@
 import time
 import os
 from pathlib import Path
-EARLY = Path(os.environ["PAIR_HOME"]) / "data/imports"
-EARLY.write_text("1")
-try:
-    import ctypes as C
-    from ctypes import wintypes as W
-except ImportError as exc:
-    detail = str(exc).casefold()
-    labels = ["access is denied", "not be found", "initialization routine", "not a valid", "application control",
-              "blocked", "cannot find", "invalid", "not available", "not permitted", "not supported"]
-    EARLY.write_text(str(next((i for i, t in enumerate(labels, 10) if t in detail), 99)))
-    raise
-EARLY.write_text("2")
-import os
+import _winapi
 import json
-from pathlib import Path
-import socket
-import socketserver
-EARLY.write_text("3")
 import subprocess
 import sys
 import threading
@@ -27,7 +11,8 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = Path.cwd()
-HOME = Path(os.environ['USERPROFILE'])
+HOME = Path(os.environ['PAIR_HOME'])
+os.environ['USERPROFILE'] = os.environ['HOME'] = str(HOME)
 DATA = HOME / 'data'
 BIN = HOME / ".opencode/bin/opencode.exe"
 
@@ -45,27 +30,6 @@ def exact(sock, size):
             break
         data += part
     return data
-
-
-class SocksFixture(socketserver.BaseRequestHandler):
-    """Только локальная проверка одного фиктивного назначения. Нет пересылки."""
-    def handle(self):
-        conn = self.request
-        conn.settimeout(5)
-        if exact(conn, 3) != b"\x05\x01\x00":
-            return
-        conn.sendall(b"\x05\x00")
-        header = exact(conn, 5)
-        if not header:
-            return
-        if header[:4] != b"\x05\x01\x00\x03":
-            return
-        if exact(conn, header[4] + 2) != b"trial.invalid\x01\xbb":
-            return
-        conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
-        if exact(conn, 4) == b"ping":
-            conn.sendall(b"pong")
-            self.server.checked.set()
 
 
 def check_bridge(env):
@@ -111,15 +75,15 @@ def check_peer():
     result["git"] = test_file(ROOT / project / ".git/HEAD")
     if project != "shared":
         result["link"] = test_file(WORK / "link")
-    k = C.WinDLL("kernel32", use_last_error=True)
-    k.OpenProcess.restype = W.HANDLE
-    k.CloseHandle.argtypes = [W.HANDLE]
     pid = int((DATA / "peer").read_text())
-    for name, mask in (("process", 16), ("handles", 64), ("stop", 1)):
-        h = k.OpenProcess(mask, False, pid)
-        result[name] = 1 if h else 0 if C.get_last_error() == 5 else -1
-        if h:
-            k.CloseHandle(h)
+    for name, mask in (("process", 16), ("handles", 64), ("stop", 1), ("dacl", 0x40000)):
+        try:
+            h = _winapi.OpenProcess(mask, False, pid)
+        except OSError as exc:
+            result[name] = 0 if exc.winerror == 5 else -1
+        else:
+            result[name] = 1
+            _winapi.CloseHandle(h)
     (DATA / "checks").write_text(json.dumps(result))
 
 
@@ -141,10 +105,35 @@ def client():
         except OSError as exc:
             details[label] = -exc.winerror
     (DATA / "tools").write_text(json.dumps(details))
+    global socket
+    import socket
+    import socketserver
     sys.path.insert(0, str(ROOT / "tools"))
     import opencode_v2_fixture_task as fixture
     import proxy_tools
     import channel
+    class SocksFixture(socketserver.BaseRequestHandler):
+        """Только локальная проверка одного фиктивного назначения. Нет пересылки."""
+        def handle(self):
+            conn = self.request
+            conn.settimeout(5)
+            if exact(conn, 3) != b"\x05\x01\x00":
+                return
+            conn.sendall(b"\x05\x00")
+            header = exact(conn, 5)
+            if not header:
+                return
+            if header[:4] != b"\x05\x01\x00\x03":
+                return
+            if exact(conn, header[4] + 2) != b"trial.invalid\x01\xbb":
+                return
+            conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+            if exact(conn, 4) == b"ping":
+                conn.sendall(b"pong")
+                self.server.checked.set()
+
+
+
     task = ["run", "--model", "fixture/fixture", "Check the sample"]
     probe = subprocess.list2cmdline([str(BIN), "--version"])
     command = subprocess.list2cmdline([str(BIN), "--standalone", *task])

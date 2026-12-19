@@ -151,7 +151,7 @@ def verify(process, mode, expected):
         if mode == "restricted":
             checked(token_info(token, 11, buf, len(buf), C.byref(length)))
             count = dword.from_buffer(buf).value
-            if count != 4 or expected not in {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}:
+            if count != 5 or expected not in {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}:
                 raise ValueError("restriction")
     finally:
         release(token)
@@ -211,35 +211,26 @@ def environment(key):
 
 
 def desktop(stack, key):
-    # Отдельная неинтерактивная оконная станция. Рабочий стол владельца не затрагивается.
+    # Отдельный рабочий стол на автоматически созданной станции одноразовой службы.
     user = C.WinDLL("user32", use_last_error=True)
-    station = api(user, "CreateWindowStationW", handle, W.LPCWSTR, dword, dword, ptr)
     create_desk = api(user, "CreateDesktopW", handle, W.LPCWSTR, ptr, ptr, dword, dword, ptr)
     current = api(user, "GetProcessWindowStation", handle)
-    attach = api(user, "SetProcessWindowStation", W.BOOL, handle)
-    name = PACKAGES[key]
+    info = api(user, "GetUserObjectInformationW", W.BOOL, handle, C.c_int, ptr, dword, ptr)
+    name = C.create_unicode_buffer(256)
+    checked(info(current(), 2, name, C.sizeof(name), C.byref(dword())))
+    if not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
+        raise RuntimeError("station")
     sd = ptr()
     acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{current_sid()})(A;;GA;;;{IDS[key]})S:(ML;;NW;;;LW)"
     checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
     try:
         attrs = channel.SecurityAttributes(C.sizeof(channel.SecurityAttributes), sd, False)
-        original = current()
-        checked(original)
-        ws = station(name, 0, 0x10000000, C.byref(attrs))
-        checked(ws)
-        stack.callback(api(user, "CloseWindowStation", W.BOOL, handle), ws)
-        checked(attach(ws))
-        try:
-            desk = create_desk("Fixture", None, None, 0, 0x10000000, C.byref(attrs))
-            checked(desk)
-            stack.callback(api(user, "CloseDesktop", W.BOOL, handle), desk)
-        finally:
-            checked(attach(original))
+        desk = create_desk(PACKAGES[key], None, None, 0, 0x10000000, C.byref(attrs))
+        checked(desk)
+        stack.callback(api(user, "CloseDesktop", W.BOOL, handle), desk)
     finally:
         local_free(sd)
-    return C.create_unicode_buffer(name + "\\Fixture")
-
-
+    return C.create_unicode_buffer(name.value + chr(92) + PACKAGES[key])
 
 
 def launch_one(stack, key):
@@ -269,13 +260,20 @@ def launch_one(stack, key):
         checked(open_process_token(current_process(), 0xB, C.byref(src)))
         stack.callback(release, src)
         # Проверяем совместимость с системными объектами. Эти группы не дают доступа к дереву опыта.
-        entries = (Entry * 4)()
-        for i, value in enumerate((IDS[key], "S-1-5-32-545", "S-1-5-12", "S-1-1-0")):
+        info = C.create_string_buffer(1024)
+        checked(token_info(src, 28, info, len(info), C.byref(dword())))
+        if dword.from_buffer(info).value != 1:
+            raise ValueError("logon")
+        logon = sid_text(Entry.from_buffer(info, 8).sid)
+        if not logon.startswith("S-1-5-5-"):
+            raise ValueError("session")
+        entries = (Entry * 5)()
+        for i, value in enumerate((IDS[key], "S-1-5-32-545", "S-1-5-12", "S-1-1-0", logon)):
             sid = ptr()
             checked(convert(value, C.byref(sid)))
             stack.callback(local_free, sid)
             entries[i] = Entry(sid, 0)
-        checked(restrict(src, 1, 0, None, 0, None, 4, entries, C.byref(token)))
+        checked(restrict(src, 1, 0, None, 0, None, 5, entries, C.byref(token)))
         stack.callback(release, token)
     job = job_new(None, None)
     checked(job)
@@ -284,8 +282,9 @@ def launch_one(stack, key):
     checked(job_set(job, 9, C.byref(limits), C.sizeof(limits)))
     si, proc = Startup(), Process()
     si.cb, si.attributes = C.sizeof(si), C.addressof(attrs)
-    station = desktop(stack, key)
-    si.desktop = C.addressof(station)
+    if MODE != "control":
+        station = desktop(stack, key)
+        si.desktop = C.addressof(station)
     args = [sys.executable, "-I", "-B", "-S", str(ROOT / "tools/client.py")]
     line = C.create_unicode_buffer(subprocess.list2cmdline(args))
     argv = (sys.executable, line, None, None, False, 0x80404, environment(key), str(ROOT / PROJECTS[key]),
@@ -331,7 +330,7 @@ def report(k, p, job):
     code = dword()
     checked(result(p.process, C.byref(code)))
     row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "success")}
-    for name in ("checks", "tools", "error", "imports", "answer"):
+    for name in ("checks", "tools", "error", "answer"):
         if (folder / name).is_file():
             row[name] = json.loads((folder / name).read_bytes())
     row["disk_kib"] = sum(f.stat().st_size for f in folder.rglob("*")
