@@ -547,9 +547,9 @@ if __name__ == "__main__":
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
         PRINT_LOGS = MODE == "restricted_log"
-        PRIVATE_SERVER = MODE == "restricted_server"
+        PRIVATE_SERVER = MODE in ("control_server", "restricted_server")
         if PRINT_LOGS or PRIVATE_SERVER:
-            MODE = "restricted"
+            MODE = "control" if MODE == "control_server" else "restricted"
         if (roots_ok([ROOT / "alpha", ROOT / "alpha/.git"])
                 or roots_ok([ROOT / "alpha", ROOT / "alpha"])):
             raise ValueError("overlap")

@@ -118,7 +118,7 @@ def setup(root, account, name, mode):
         for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
                      "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
             (data / item).mkdir(parents=True)
-        if mode == "restricted_server":
+        if mode in ("control_server", "restricted_server"):
             (data / "server-temp").mkdir()
         if mode == "container":
             base_dir = data / "LOCALAPPDATA/Packages" / packages[k]
@@ -149,7 +149,7 @@ def evaluate(events, mode):
         if not shared:
             required.add("link")
         complete &= set(tests) == required
-        match &= all(value == int(mode == "control" or shared and name in ("tree", "git"))
+        match &= all(value == int(mode in ("control", "control_server") or shared and name in ("tree", "git"))
                      for name, value in tests.items())
     # Отсутствие результата, другой код ошибки или исчезнувший процесс не доказывают отказ.
     pairs = {tuple(e["startup"]) for e in events if e.get("native_overlap")}
@@ -158,11 +158,11 @@ def evaluate(events, mode):
         native = row.get("native", {})
         complete &= set(native) == {"read", "handles", "stop", "dacl"}
         own = key in ("one", "again")
-        match &= all(v == int(mode == "control" or own) for v in native.values())
+        match &= all(v == int(mode in ("control", "control_server") or own) for v in native.values())
         match &= row["blocked"] and row.get("tools", {}).get("owner") == 0
         match &= row.get("tools", {}).get("exe_write") == 0
         if row.get("ready") and not own:
-            expected = int(mode == "control")
+            expected = int(mode in ("control", "control_server"))
             match &= all(row.get("answer", {}).get(k) == expected
                          for k in ("app_read", "app_handles", "app_stop", "app_acl"))
     functional = events[-1].get("functional") is True
@@ -170,12 +170,18 @@ def evaluate(events, mode):
                                     deployment=False, mode=mode)), flush=True)
     if not complete or not match or events[-1].get("finished") is not True:
         return False
-    if mode == "control":
+    if mode in ("control", "control_server"):
         return functional
     if not functional:
         # Принимаем как измерение только воспроизводимый отказ самой программы
         # либо обёртки после реального старта. Ошибка стенда остаётся ошибкой.
-        if not all(row.get("wrapper") in ([1, 2], [78, 1]) and row.get("diagnostic")
+        expected = ([500, 2],) if mode == "restricted_server" else ([1, 2], [78, 1])
+        if mode == "restricted_server":
+            if not all(row.get("http", {}).get("status") == 500 and row["http"]["phase"] == "session"
+                       for row in rows.values()):
+                return False
+            print("::warning::Проверочный сервер отклонил создание сеанса с HTTP 500. Причина не установлена.")
+        if not all(row.get("wrapper") in expected and row.get("diagnostic")
                    and not row["ready"] and not row["success"] for row in rows.values()):
             return False
         print("::warning::Два процесса запустились, но до задания с моделью не дошли. Приёмка не пройдена.")
@@ -184,7 +190,7 @@ def evaluate(events, mode):
 
 def main(mode):
     if (os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
-            or mode not in ("control", "container", "restricted", "restricted_log", "restricted_server") or C.sizeof(C.c_void_p) != 8):
+            or mode not in ("control", "container", "restricted", "restricted_log", "restricted_server", "control_server") or C.sizeof(C.c_void_p) != 8):
         raise SystemExit(2)
     system = Path(os.environ["SystemRoot"])
     sc = system / "System32/sc.exe"

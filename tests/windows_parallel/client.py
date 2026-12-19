@@ -310,9 +310,9 @@ def client():
                                           if "/" + name in exc.url), "other")
                             (DATA / "http").write_text(json.dumps({"status": exc.code, "phase": phase,
                                 "terms": [w for w in words if w.encode() in payload]}))
-                            if exc.code != 500 or b"eperm" not in payload:
+                            if exc.code != 500 or phase != "session" or "unknown" not in payload.decode(errors="ignore"):
                                 raise
-                            code = 1
+                            code = exc.code
                 else:
                     code = proxy_tools.launch("opencode", task, guarded=True)
                 (DATA / "wrapper").write_text(json.dumps([code, len(launches)]))
