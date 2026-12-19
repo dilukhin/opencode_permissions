@@ -196,6 +196,20 @@ def client(key, other, data, wait):
     wait("decided")
     outcome = {}
     if other:
+        import _winapi
+        # Проверяем только возможность открытия известных процессов стенда, без чтения памяти.
+        pids = json.loads((data / "neighbor").read_text())
+        for label, access in (("app_read", 16), ("app_stop", 1), ("app_handles", 64), ("app_acl", 0x40000)):
+            outcome[label] = 0
+            for pid in pids:
+                try:
+                    h = _winapi.OpenProcess(access, False, pid)
+                except OSError as exc:
+                    if exc.winerror != 5:
+                        outcome[label] = -1
+                else:
+                    _winapi.CloseHandle(h)
+                    outcome[label] = 1
         try:
             outcome["peer"] = int(exchange("consume", other, other) != "denied")
         except OSError as exc:

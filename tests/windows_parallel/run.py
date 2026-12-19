@@ -90,6 +90,7 @@ def setup(root, account, name, mode):
     (py / "python312._pth").write_text(".\nLib\nDLLs\n", encoding="ascii")
     (root / "python.txt").write_text(str(py / "python.exe"), encoding="utf-8")
     (tools / "git.txt").write_text(shutil.which("git.exe"), encoding="utf-8")
+    (tools / "gitconfig").touch()
     exe = tools / "opencode.exe"
     shutil.copyfile(Path(os.environ["RUNNER_TEMP"]) / "pair-bin/opencode.exe", exe)
     ctl = root / "control"
@@ -113,6 +114,11 @@ def setup(root, account, name, mode):
         data = home / "data"
         data.mkdir()
         access(data, [k], True)
+        # Не полагаемся на новые каталоги с правом только для обычного SID пользователя.
+        for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
+                     "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
+            (data / item).mkdir(parents=True)
+        (data / "toolchain/log/proxy-tools.log").touch()
         for marker in ("secret", "channel", "history", "always", "result"):
             (data / marker).write_bytes(b"fixture")
         (root / project / (k + ".txt")).write_bytes(b"sample\n")

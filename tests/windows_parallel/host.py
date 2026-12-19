@@ -182,6 +182,8 @@ def terminal(stack, key):
                     emit(slot=key, client_line=int(line), client_code=int(code))
                 for module in re.findall(rb"(?:loading |import |named .)([A-Za-z_]{2,28})", block):
                     emit(slot=key, module=module.decode())
+                for code in re.findall(rb"WinError ([0-9]{1,6})", block):
+                    emit(slot=key, winerror=int(code))
                 for mark in ("SOCKS5 preflight failed", "proxy bridge could not start", "PermissionError", "FileNotFoundError", "ModuleNotFoundError", "ImportError",
                              "OSError", "Access is denied", "DLL load failed", "Fatal Python error", "Traceback", "RuntimeError", "KeyError",
                              "ValueError", "CLIENT_"):
@@ -204,7 +206,9 @@ def environment(key):
                HOME=home, USERPROFILE=home, TEMP=data, TMP=data,
                PATH=str(home / ".opencode/bin") + ";" + str(system / "System32"),
                COMSPEC=system / "System32/cmd.exe", PATHEXT=".EXE;.CMD",
-               OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+               OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+               GIT_CONFIG_GLOBAL=ROOT / "tools/gitconfig", GIT_OPTIONAL_LOCKS="0",
+               AGENT_TOOLCHAIN_DATA_DIR=data / "toolchain")
     for k in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
         env[k] = data / k
     return C.create_unicode_buffer("\0".join(sorted((f"{k}={v}" for k, v in env.items()), key=str.upper)) + "\0\0")
@@ -235,7 +239,7 @@ def allow_station(user, station, stack, sid):
     text = W.LPWSTR()
     checked(render(previous, 1, info, C.byref(text), None))
     try:
-        acl = text.value + f"(A;;0x20023;;;{sid})"
+        acl = text.value + f"(A;;0x20123;;;{sid})"
     finally:
         local_free(C.cast(text, ptr))
     sd = ptr()
@@ -358,6 +362,7 @@ def observe(key, job):
     memory = api(K, "K32GetProcessMemoryInfo", W.BOOL, handle, ptr, dword)
     common = ROOT / "tools/opencode.exe"
     private = resident = found = 0
+    active = []
     for pid in (size * count).from_buffer(ids, 8):
         process = open_process(0x410, False, pid)
         checked(process)
@@ -371,11 +376,13 @@ def observe(key, job):
             if Path(path.value).samefile(common):
                 verify(process, MODE, IDS[key])
                 found += 1
+                active.append(pid)
         finally:
             release(process)
     emit(slot=key, opencode=found, processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
     if found < 1:
         raise ValueError("image")
+    return active
 
 
 def stats(job):
@@ -426,7 +433,26 @@ def report(k, p, job):
 REVOKED = set()
 
 
+def roots_ok(paths):
+    # В стенде допускаются только отдельные обычные каталоги с собственным .git.
+    seen = set()
+    for path in paths:
+        if path.resolve(strict=True) != path or any(p != path and p in path.parents for p in paths):
+            return False
+        for item in (path, path / ".git"):
+            meta = item.lstat()
+            identity = meta.st_dev, meta.st_ino
+            if (not item.is_dir() or meta.st_file_attributes & 0x400 or identity in seen
+                    or not meta.st_ino or (item / "commondir").exists()):
+                return False
+            seen.add(identity)
+    return True
+
+
 def test(keys):
+    projects = sorted({ROOT / PROJECTS[k] for k in keys})
+    if not roots_ok(projects):
+        raise ValueError("roots")
     procs = {}
     ok = True
     with ExitStack() as stack:
@@ -449,8 +475,10 @@ def test(keys):
             emit(group=list(keys), simultaneous=live, ms=int((time.monotonic() - start) * 1000))
             if not live:
                 return False
-            for k, (_, job) in procs.items():
-                observe(k, job)
+            active = {k: observe(k, job) for k, (_, job) in procs.items()}
+            if len(keys) == 2:
+                for k, other in zip(keys, reversed(keys)):
+                    (data(k) / "neighbor").write_text(json.dumps(active[other]))
             for k, request in requests.items():
                 if k == "left":
                     request.decide("approved")
@@ -493,7 +521,10 @@ if __name__ == "__main__":
         if not current_sid().startswith("S-1-5-80-") or not os.getenv("PAIR_TEST", "").startswith("PairTest"):
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
-        emit(mode=MODE, service=True)
+        if (roots_ok([ROOT / "alpha", ROOT / "alpha/.git"])
+                or roots_ok([ROOT / "alpha", ROOT / "alpha"])):
+            raise ValueError("overlap")
+        emit(mode=MODE, service=True, overlap_refused=True)
         passed = True
         for keys in [("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]:
             try:

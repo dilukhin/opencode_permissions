@@ -107,6 +107,9 @@ def client():
                          b"could not", b"cannot", b"unable", b"invalid")
                 details["git_error"] = next((index for index, key in enumerate(cases, 1)
                                              if key in p.stderr.lower()), 0)
+                details["git_location"] = [t.decode() for t in (b"config", b"worktree", b"repository", b"index",
+                                             b".git", b"attributes", b"ignore", b"programdata", b"directory")
+                                           if t in p.stderr.lower()]
         except OSError as exc:
             details[label] = -exc.winerror
     try:
