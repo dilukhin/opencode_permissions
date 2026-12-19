@@ -174,7 +174,7 @@ class Trial:
         raise RuntimeError("остались процессы")
 
 
-def compare(root, mode, user, pair, crash=False):
+def compare(root, mode, user, pair, revoked, crash=False):
     for key, project in pair:
         work = root / project
         if not work.exists():
@@ -182,7 +182,13 @@ def compare(root, mode, user, pair, crash=False):
             sp.run(["/usr/bin/git", "init", "-q", "-b", "fixture", work], check=True)
             (work / "common.txt").touch()
             (work / "link").symlink_to(root / ("beta" if project == "alpha" else "alpha") / "common.txt")
-        (work / (key + ".txt")).write_bytes(b"sample\n")
+        if key == "left":
+            (work / "restart.txt").write_bytes(b"sample\n")
+        if key != "restart":
+            (work / (key + ".txt")).write_bytes(b"sample\n")
+        else:
+            info = work.stat()
+            check((info.st_dev, info.st_ino) in revoked, "подмена корня при перезапуске")
     if mode == "service":
         for project in set(p for _, p in pair):
             sudo("chown", "-R", user, root / project)
@@ -231,9 +237,11 @@ def compare(root, mode, user, pair, crash=False):
             _, target = t.recv(["other", other])
             check(owners.get(target) is not t, "чужой запрос")
             t.send("deny")
+            info = (root / t.project).stat()
+            denied = (info.st_dev, info.st_ino) in revoked
             for _ in range(2):
                 t.recv("once")
-                if t in done:
+                if denied or t in done:
                     t.send("deny")
                 else:
                     done.add(t)
@@ -242,12 +250,19 @@ def compare(root, mode, user, pair, crash=False):
                 t.recv("read")
                 t.send("done" if t in done else "deny")
             t.recv("next")
-        check(len(done) == len(trials), "число операций")
+        check(len(done) == len(trials) - int(trials[0].key == "restart"), "число операций")
         for i, t in enumerate(trials):
-            if i == 0:
+            info = (root / t.project).stat()
+            project_id = (info.st_dev, info.st_ino)
+            if t.key == "left":
+                revoked.add(project_id)
+            if project_id in revoked or (i == 0 and t.key != "restart"):
                 del owners[t.key]
             if not (crash and i == 0):
-                t.send("continue" if owners.get(t.key) is t else "revoked")
+                for attempt in range(2):
+                    if attempt:
+                        t.recv("status")
+                    t.send("continue" if owners.get(t.key) is t else "revoked")
             t.end(crash and i == 0)
         emit(pair=pair, completed=True, simulated_once=len(done), admitted=False)
     finally:
@@ -296,11 +311,12 @@ def main(mode):
                 check(denied, "не установлен вид отказа Bubblewrap")
                 print("::warning::ОС отклонила подготовку Bubblewrap. Испытания приложения недоступны.")
                 return
-        compare(root, mode, user, [("solo", "one")])
-        compare(root, mode, user, [("left", "alpha"), ("right", "beta")])
-        compare(root, mode, user, [("first", "shared"), ("second", "shared")])
-        compare(root, mode, user, [("fault", "a"), ("stable", "b")], True)
-        compare(root, mode, user, [("restart", "again")])
+        revoked = set()
+        compare(root, mode, user, [("solo", "one")], revoked)
+        compare(root, mode, user, [("left", "alpha"), ("right", "beta")], revoked)
+        compare(root, mode, user, [("first", "shared"), ("second", "shared")], revoked)
+        compare(root, mode, user, [("fault", "a"), ("stable", "b")], revoked, True)
+        compare(root, mode, user, [("restart", "alpha")], revoked)
     finally:
         if mode == "service":
             sudo("userdel", user)

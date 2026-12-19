@@ -161,10 +161,15 @@ def exercise(sock):
                     # Нет подтверждения через терминал. Ответ имеет силу только на этой связи.
                     peer = report(sock, "ready")
                     require(report(sock, ["other", peer]) == "deny", 21)
-                    require(report(sock, "once") == "unknown", 22)
+                    restart = HOME.name == "restart"
+                    require(report(sock, "once") == ("deny" if restart else "unknown"), 22)
                     require(report(sock, "once") == "deny", 23)
-                    require(report(sock, "read") == report(sock, "read") == "done", 24)
-                    require(report(sock, "next") in ("revoked", "continue"), 25)
+                    require(report(sock, "read") == report(sock, "read") == ("deny" if restart else "done"), 24)
+                    expected = "continue" if HOME.name in ("right", "second", "stable") else "revoked"
+                    require(report(sock, "next") == expected, 25)
+                    # Проверяем действующее состояние после отзыва, в том числе
+                    # при новом открытии того же проекта с другим экземпляром.
+                    require(report(sock, "status") == expected, 26)
                 return super().__getitem__(index)
 
         fixture.CALLS = Steps((k, dict(v, path=sample.name)) for k, v in fixture.CALLS if k in ("read", "edit"))
