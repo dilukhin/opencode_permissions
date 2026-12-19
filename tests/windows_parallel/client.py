@@ -279,25 +279,40 @@ def client():
                         from opencode_legacy import native_version
                         require(version.returncode == 0 and native_version(BIN) == "2.4.6", 37)
                         proxy_tools._guarded_args(task, (version.stdout or version.stderr).strip())
-                        with private_session(entry, WORK, env) as api:
-                            session = api("/api/session", {"agent": "build",
-                                "model": {"providerID": "fixture", "id": "fixture"},
-                                "location": {"directory": str(WORK)}})["data"]["id"]
-                            route = "/api/session/" + session
-                            api(route + "/prompt", {"text": "Check the sample"})
-                            deadline = time.monotonic() + 90
-                            while time.monotonic() < deadline:
-                                require(not api(route + "/permission")["data"], 38)
-                                messages = api(route + "/message?order=asc")["data"]
-                                if any(m["type"] == "idle" for m in messages):
-                                    break
-                                time.sleep(.15)
-                            parts = [p for m in messages if m["type"] == "assistant"
-                                     for p in m["content"] if p["type"] == "tool"]
-                            require([p["name"] for p in parts] == ["read", "edit", "read"]
-                                    and all(p["state"]["status"] == "completed" for p in parts), 39)
-                            require(any("revised" in c.get("text", "") for c in parts[-1]["state"]["content"]), 40)
-                    code = 0
+                        from urllib.error import HTTPError
+                        try:
+                            with private_session(entry, WORK, env) as api:
+                                session = api("/api/session", {"agent": "build",
+                                    "model": {"providerID": "fixture", "id": "fixture"},
+                                    "location": {"directory": str(WORK)}})["data"]["id"]
+                                route = "/api/session/" + session
+                                api(route + "/prompt", {"text": "Check the sample"})
+                                deadline = time.monotonic() + 90
+                                while time.monotonic() < deadline:
+                                    require(not api(route + "/permission")["data"], 38)
+                                    messages = api(route + "/message?order=asc")["data"]
+                                    if any(m["type"] == "idle" for m in messages):
+                                        break
+                                    time.sleep(.15)
+                                parts = [p for m in messages if m["type"] == "assistant"
+                                         for p in m["content"] if p["type"] == "tool"]
+                                require([p["name"] for p in parts] == ["read", "edit", "read"]
+                                        and all(p["state"]["status"] == "completed" for p in parts), 39)
+                                require(any("revised" in c.get("text", "") for c in parts[-1]["state"]["content"]), 40)
+                            code = 0
+                        except HTTPError as exc:
+                            payload = exc.read(8192).lower()
+                            words = ("eperm", "spawn", "access", "denied", "permission", "eacces", "enoent",
+                                     "git", "unknown", "not found", "invalid", "error", "failed", "mkdir",
+                                     "file", "init", "agent", "model", "sqlite", "database", "internal",
+                                     "forbidden", "unauthorized", "worktree", "directory", "project", "process")
+                            phase = next((name for name in ("prompt", "permission", "message", "session")
+                                          if "/" + name in exc.url), "other")
+                            (DATA / "http").write_text(json.dumps({"status": exc.code, "phase": phase,
+                                "terms": [w for w in words if w.encode() in payload]}))
+                            if exc.code != 500 or b"eperm" not in payload:
+                                raise
+                            code = 1
                 else:
                     code = proxy_tools.launch("opencode", task, guarded=True)
                 (DATA / "wrapper").write_text(json.dumps([code, len(launches)]))

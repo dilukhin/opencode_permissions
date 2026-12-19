@@ -414,7 +414,7 @@ def report(k, p, job):
     code = dword()
     checked(result(p.process, C.byref(code)))
     row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "diagnostic", "success")}
-    for name in ("checks", "tools", "error", "answer", "wrapper", "version", "native"):
+    for name in ("checks", "tools", "error", "answer", "wrapper", "version", "native", "http"):
         if (folder / name).is_file():
             row[name] = json.loads((folder / name).read_bytes())
     row["disk_kib"] = sum(f.stat().st_size for f in folder.rglob("*")
