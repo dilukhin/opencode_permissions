@@ -69,6 +69,10 @@ def main(binary, version):
                 check(api, project, stage)
                 run_task(api, project, "candidate")
 
+        if version == "2.4.6":
+            from observe_save import exercise
+            exercise(binary, project, env, config, provider, ready)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
