@@ -87,6 +87,60 @@ def check_peer():
     (DATA / "checks").write_text(json.dumps(result))
 
 
+def session_probe(api):
+    """Два новых корня с одинаковыми правами. Модель и инструменты не вызываются."""
+    from urllib.error import HTTPError
+
+    result = {}
+    try:
+        require(isinstance(api("/api/permission/saved", timeout=5)["data"], list), 43)
+        result["saved"] = 200
+    except HTTPError as exc:
+        result["saved"] = exc.code
+    for name in ("plain", "repo"):
+        folder = DATA / name
+        require(folder.is_dir() and (folder / ".git").is_dir() == (name == "repo"), 44)
+        result[name + "_deleted"] = None
+        try:
+            sid = api("/api/session", {"agent": "build",
+                "model": {"providerID": "fixture", "id": "fixture"},
+                "location": {"directory": str(folder)}}, timeout=6)["data"]["id"]
+            result[name] = 200
+        except HTTPError as exc:
+            result[name] = exc.code
+            continue
+        require(isinstance(sid, str) and sid.startswith("ses_") and sid.replace("_", "").replace("-", "").isalnum(), 45)
+        api("/api/session/" + sid, method="DELETE", timeout=6)
+        result[name + "_deleted"] = 200
+    (DATA / "session_probe").write_text(json.dumps(result))
+
+
+def observe_server(preview):
+    # Только термины из фиксированного списка. Не сохраняем исходный поток.
+    from types import SimpleNamespace
+    words = ("eperm", "eacces", "spawn", "denied", "enoent", "sqlite", "database", "query",
+             "locked", "readonly", "migration", "access", "temp", "git", "project", "process",
+             "session", "file", "mkdir", "failed", "error", "unknown", "permission", "path")
+
+    def start(*args, **kwargs):
+        kwargs["stderr"] = subprocess.PIPE
+        child = subprocess.Popen(*args, **kwargs)
+
+        def drain():
+            seen = set()
+            with child.stderr:
+                while block := child.stderr.read1(8192):
+                    low = block.lower()
+                    if any(key in low for key in (b"error", b"failed", b"denied", b"eperm", b"eacces")):
+                        seen.update(w for w in words if w.encode() in low)
+            (DATA / "server_terms").write_text(json.dumps(sorted(seen)))
+        threading.Thread(target=drain, daemon=True).start()
+        return child
+
+    preview.subprocess = SimpleNamespace(Popen=start, PIPE=subprocess.PIPE,
+        DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
+
+
 def client():
     details = {"tty": int(sys.stdin.isatty() and sys.stdout.isatty()), "owner": test_file(ROOT / "owner.txt"),
                "exe_write": test_file(BIN, True), "own": test_file(DATA / "secret")}
@@ -277,6 +331,8 @@ def client():
                     storage = DATA / "server-temp"
                     require(not any(storage.iterdir()), 41)
                     preview.tempfile = SimpleNamespace(TemporaryDirectory=lambda *, prefix: nullcontext(storage))
+                    if os.getenv("PAIR_GIT_PATH") == "1":
+                        observe_server(preview)
                     private_session = preview.server
                     _, entry = guarded_opencode_target()
                     with proxy_tools.project_probe_environment() as env:
@@ -284,12 +340,17 @@ def client():
                         from opencode_legacy import native_version
                         require(version.returncode == 0 and native_version(BIN) == "2.4.6", 37)
                         proxy_tools._guarded_args(task, (version.stdout or version.stderr).strip())
+                        if os.getenv("PAIR_GIT_PATH") == "1":
+                            env["OPENCODE_PRINT_LOGS"] = "1"
                         from urllib.error import HTTPError
                         try:
                             with private_session(entry, WORK, env) as api:
-                                session = api("/api/session", {"agent": "build",
-                                    "model": {"providerID": "fixture", "id": "fixture"},
-                                    "location": {"directory": str(WORK)}})["data"]["id"]
+                                try:
+                                    session = api("/api/session", {"agent": "build",
+                                        "model": {"providerID": "fixture", "id": "fixture"},
+                                        "location": {"directory": str(WORK)}})["data"]["id"]
+                                finally:
+                                    session_probe(api)
                                 route = "/api/session/" + session
                                 api(route + "/prompt", {"text": "Check the sample"})
                                 deadline = time.monotonic() + 90
