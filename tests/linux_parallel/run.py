@@ -144,7 +144,15 @@ class Trial:
         count = sum(Path("/proc", pid, "comm").read_text().strip() == "opencode" for pid in self.pids())
         check(count > 0, "процесс OpenCode")
         self.cpu_start = self.cpu()
-        self.disk = int(sudo("-u", pwd.getpwuid(self.uid).pw_name, "du", "-sk", self.home / "data").split()[0])
+        # OpenCode удаляет временные индексы во время обхода. Повторяем только измерение.
+        for _ in range(5):
+            volume = sp.run(["sudo", "-n", "-u", pwd.getpwuid(self.uid).pw_name, "du", "-sk", self.home / "data"],
+                            capture_output=True, timeout=10)
+            if volume.returncode == 0:
+                break
+            time.sleep(.2)
+        check(volume.returncode == 0, "измерение диска")
+        self.disk = int(volume.stdout.split()[0])
         emit(key=self.key, native=count, ready_ms=int(1000 * (time.monotonic() - self.start)),
              cpu_ms=self.cpu_start, disk_kib=self.disk,
              group_kib=int((self.group / "memory.current").read_text()) // 1024)
@@ -274,6 +282,20 @@ def main(mode):
             shutil.copyfile(file, tools / file.name)
         shutil.copyfile(Path(os.environ["RUNNER_TEMP"]) / "fixture84/opencode", tools / "opencode")
         (tools / "opencode").chmod(0o555)
+        if mode != "control":
+            probe = sp.run(["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                            "--uid=" + user, "-p", "NoNewPrivileges=yes", "/usr/bin/bwrap", "--unshare-all",
+                            "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+                            "--symlink", "usr/lib64", "/lib64", "/usr/bin/true"],
+                           capture_output=True, timeout=15)
+            if probe.returncode:
+                error = probe.stderr.lower()
+                denied = b"bwrap:" in error and (b"operation not permitted" in error or b"permission denied" in error)
+                emit(bwrap=False, permission_denied=denied, uid_map=b"uid map" in error,
+                     namespace=b"namespace" in error, jobs=None, admitted=False)
+                check(denied, "не установлен вид отказа Bubblewrap")
+                print("::warning::ОС отклонила подготовку Bubblewrap. Испытания приложения недоступны.")
+                return
         compare(root, mode, user, [("solo", "one")])
         compare(root, mode, user, [("left", "alpha"), ("right", "beta")])
         compare(root, mode, user, [("first", "shared"), ("second", "shared")])
