@@ -48,13 +48,26 @@ def setup(root, account, name, mode):
     (root / "spec.json").write_text(json.dumps([mode, packages, ids, SLOTS]), encoding="ascii")
 
     def access(target, keys, write=False):
-        right = "M" if write else "RX"
-        run(acl, target, "/grant", account + ":(OI)(CI)" + right,
-            *["*" + ids[k] + ":(OI)(CI)" + right for k in keys])
+        # У ограничивающих SID нет записи в базе учётных записей. Список задаём по SID.
+        adv = C.WinDLL("advapi32", use_last_error=True)
+        descriptor = C.c_void_p()
+        inherit = "" if target == root else "OICI"
+        mask = "0x1301bf" if write else "FRFX"
+        sddl = "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)" + "".join(
+            f"(A;{inherit};{mask};;;{ids[k]})" for k in keys)
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                W.LPCWSTR(sddl), 1, C.byref(descriptor), None):
+            raise C.WinError(C.get_last_error())
+        try:
+            if not adv.SetFileSecurityW(W.LPCWSTR(str(target)), 4, descriptor):
+                raise C.WinError(C.get_last_error())
+        finally:
+            C.windll.kernel32.LocalFree(descriptor)
+        run(acl, target, "/grant", account + ":" + ("(OI)(CI)" if inherit else "") + ("M" if write else "RX"))
         if write:
             run(acl, target, "/setintegritylevel", "(OI)(CI)L")
 
-    run(acl, root, "/grant", account + ":RX", *["*" + v + ":RX" for v in ids.values()])
+    access(root, SLOTS)
     tools = root / "tools"
     tools.mkdir()
     access(tools, SLOTS)

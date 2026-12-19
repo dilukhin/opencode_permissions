@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import traceback
+import re
 
 ROOT = Path.cwd()
 LOG = ROOT / "control/events"
@@ -151,7 +152,7 @@ def verify(process, mode, expected):
         release(token)
 
 
-def terminal(stack):
+def terminal(stack, key):
     def pair():
         read, write = os.pipe()
         return (stack.enter_context(os.fdopen(read, "rb", buffering=0)),
@@ -170,8 +171,15 @@ def terminal(stack):
 
     def drain():
         try:
-            while reader.read(4096):
-                pass
+            while block := reader.read(4096):
+                # Только категории ошибок, без содержимого терминала.
+                for line, code in re.findall(rb"CLIENT_ [a-zA-Z]+ ([0-9]{1,5}) ([0-9]{1,8})", block):
+                    emit(slot=key, client_line=int(line), client_code=int(code))
+                for mark in ("PermissionError", "FileNotFoundError", "ModuleNotFoundError", "ImportError",
+                             "OSError", "Fatal Python error", "Traceback", "RuntimeError", "KeyError",
+                             "ValueError", "CLIENT_"):
+                    if mark.encode() in block:
+                        emit(slot=key, console=mark.replace(" ", "_"))
         except (ValueError, OSError):
             pass
 
@@ -185,7 +193,7 @@ def environment(key):
     system = Path(os.environ["SystemRoot"])
     env = {k: v for k, v in os.environ.items() if k.upper() in (
         "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA")}
-    env.update(HOME=home, USERPROFILE=home, TEMP=data, TMP=data,
+    env.update(PAIR_HOME=home, HOME=home, USERPROFILE=home, TEMP=data, TMP=data,
                PATH=str(home / ".opencode/bin") + ";" + str(system / "System32"),
                COMSPEC=system / "System32/cmd.exe", PATHEXT=".EXE;.CMD",
                OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
@@ -195,7 +203,7 @@ def environment(key):
 
 
 def launch_one(stack, key):
-    hp = terminal(stack)
+    hp = terminal(stack, key)
     n = size()
     count = 1 + int(MODE == "container")
     init(None, count, 0, C.byref(n))
@@ -333,10 +341,10 @@ if __name__ == "__main__":
             try:
                 passed = test(keys) and passed
             except Exception as exc:
-                emit(group=list(keys), failure=type(exc).__name__, line=traceback.extract_tb(exc.__traceback__)[-1].lineno,
+                emit(group=list(keys), failure=type(exc).__name__, line=traceback.extract_tb(exc.__traceback__)[-1].lineno, trace=[f.lineno for f in traceback.extract_tb(exc.__traceback__)][-4:],
                      code=getattr(exc, "winerror", None) or (exc.args[0] if exc.args and type(exc.args[0]) is int else 0))
                 passed = False
         emit(functional=passed, deployment=False, finished=passed or MODE != "control")
     except Exception as exc:
-        emit(failure=type(exc).__name__, line=traceback.extract_tb(exc.__traceback__)[-1].lineno, finished=False)
+        emit(failure=type(exc).__name__, line=traceback.extract_tb(exc.__traceback__)[-1].lineno, trace=[f.lineno for f in traceback.extract_tb(exc.__traceback__)][-4:], finished=False)
 

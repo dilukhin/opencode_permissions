@@ -191,6 +191,7 @@ if __name__ == "__main__":
     except Exception as exc:
         import traceback
         frame = traceback.extract_tb(exc.__traceback__)[-1]
+        print("CLIENT_", type(exc).__name__, frame.lineno, getattr(exc, "winerror", 0), flush=True)
         (DATA / "error").write_text(json.dumps({"line": frame.lineno, "error": type(exc).__name__,
              "code": getattr(exc, "winerror", None) or (exc.args[0] if exc.args and type(exc.args[0]) is int else 0)}))
         sys.exit(2)
