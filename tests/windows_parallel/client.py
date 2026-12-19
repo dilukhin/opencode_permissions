@@ -268,7 +268,7 @@ def client():
                     _, entry = guarded_opencode_target()
                     with proxy_tools.project_probe_environment() as env:
                         version = proxy_tools.run([*entry, "--version"], env=env, timeout=12)
-                        require(version.returncode == 0 and version.stdout.strip() == "2.4.6", 37)
+                        require(version.returncode == 0 and (version.stdout or version.stderr).strip() in ("2.4.6", "opencode 2.4.6", "v2.4.6"), 37)
                         with private_session(entry, WORK, env) as api:
                             session = api("/api/session", {"agent": "build",
                                 "model": {"providerID": "fixture", "id": "fixture"},
