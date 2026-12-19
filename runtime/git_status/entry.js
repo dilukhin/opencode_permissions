@@ -8,7 +8,7 @@ import { createProfile } from "./profile.js"
 import spec from "./binding.js"
 
 const execute = promisify(execFile)
-const readerHash = "b7f561caef1efd3b22363e0cc67f43fccc126a4dcffafd15ff9f27d69705ce42"
+const readerHash = "43232d3ac5cc5150d897dcc11d1ca21a82ba9c61212c810e456e7cd08cf941aa"
 const refused = "Чтение Git недоступно. Проверьте проект и разрешение git_read. Не повторяйте через оболочку."
 
 function verified(file, digest, root) {

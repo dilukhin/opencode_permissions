@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: dilukhin/agent-toolchain
-          ref: 8be2d657ad0a0ad65230dd9aec892763b18e65c6
+          ref: 25a32b3b7ad2e47b3edf9a88d085fb5996571ea1
           path: downstream
           persist-credentials: false
       - uses: actions/setup-python@v5

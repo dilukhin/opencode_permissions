@@ -32,7 +32,7 @@ def stage(project, plugin, package, env):
         (state / "manifest.json").write_text(json.dumps(empty_manifest()))
         _change(state, "add", str(project), ["git_read"])
         spec = reader.prepare(project)
-    if spec["digest"] != "b7f561caef1efd3b22363e0cc67f43fccc126a4dcffafd15ff9f27d69705ce42":
+    if spec["digest"] != "43232d3ac5cc5150d897dcc11d1ca21a82ba9c61212c810e456e7cd08cf941aa":
         raise AssertionError("Не совпадают байты исполнителя")
     spec["pythonDigest"] = hashlib.sha256(Path(spec["python"]).read_bytes()).hexdigest()
     (package / "binding.js").write_text("export default " + json.dumps(spec) + "\n", encoding="utf-8")
@@ -44,7 +44,7 @@ def stage(project, plugin, package, env):
     return state
 
 
-def revoked(api, project):
+def blocked(api, project, *, ask=False):
     session = api("/api/session", {
         "agent": "build", "model": {"providerID": "fixture", "id": "fixture"},
         "location": {"directory": str(project)}})["data"]["id"]
@@ -52,12 +52,17 @@ def revoked(api, project):
     api(route + "/prompt", {"text": "Check the local status."})
     deadline = time.monotonic() + 40
     while time.monotonic() < deadline:
-        if api(route + "/permission")["data"]:
-            raise AssertionError("Запрос после отзыва")
+        waiting = api(route + "/permission")["data"]
+        if waiting:
+            if (not ask or len(waiting) != 1 or waiting[0]["action"] != "shell"
+                    or waiting[0]["resources"] != ["git status --short"] or waiting[0].get("save")):
+                raise AssertionError("Неожиданный запрос инструмента")
+            api(route + "/permission/" + waiting[0]["id"] + "/reply", {"decision": "reject"})
+            return
         messages = api(route + "/message?order=asc")["data"]
         if any(m["type"] == "idle" for m in messages):
             tools = [p for m in messages if m["type"] == "assistant" for p in m["content"] if p["type"] == "tool"]
-            if (len(tools) == 1 and tools[0]["name"] == "git_status"
+            if (not ask and len(tools) == 1 and tools[0]["name"] == "git_status"
                     and tools[0]["state"]["status"] == "error" and "sample.txt" not in json.dumps(tools)):
                 return
             raise AssertionError(("Нет подтверждения отказа", [t["state"]["status"] for t in tools]))
@@ -97,7 +102,17 @@ def exercise_status(binary, plugin, provider, ready):
                     print(json.dumps({"structured_git": mode, "tools": 5, "answers": 0}), flush=True)
                 _change(state, "remove", str(project))
                 CALLS[:] = [("git_status", {"mode": "short"})]
-                revoked(api, project)
+                blocked(api, project)
                 print(json.dumps({"live_revocation": True, "deployment_authorized": False}), flush=True)
+            # Проверяем исходный запрет и запрос с действующим git_read на том же каталоге.
+            _change(state, "add", str(project), ["git_read"])
+            for effect in ("deny", "ask"):
+                settings["permission"]["bash"]["git status*"] = effect
+                config.write_text(json.dumps({**settings, "provider": provider}), encoding="utf-8")
+                with private_server(binary, project, env) as api:
+                    ready(api)
+                    wait_for_agent(api, project, "legacy")
+                    blocked(api, project, ask=effect == "ask")
+                    print(json.dumps({"preserved_status_decision": effect}), flush=True)
         finally:
             CALLS[:] = saved
