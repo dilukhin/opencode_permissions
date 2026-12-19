@@ -25,7 +25,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: dilukhin/agent-toolchain
-          ref: 2857683b4c03074e3b5719192146db51e69ac0ea
+          ref: 402bb9a1386958c6954b3cf930e04230b9b2f3f7
           path: downstream
           persist-credentials: false
       - name: Проверить архив OpenCode 2.4.6

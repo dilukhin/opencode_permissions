@@ -87,6 +87,99 @@ def check_peer():
     (DATA / "checks").write_text(json.dumps(result))
 
 
+def session_probe(api, fixture, sample):
+    """Два новых корня с одинаковыми правами. В обычной папке проверяем и полезный результат."""
+    from urllib.error import HTTPError
+    from urllib.parse import urlencode
+
+    def saved(folder):
+        suffix = "?" + urlencode({"location[directory]": str(folder)}) if folder else ""
+        try:
+            require(isinstance(api("/api/permission/saved" + suffix, timeout=5)["data"], list), 43)
+            return 200
+        except HTTPError as exc:
+            return exc.code
+
+    result = {"saved": saved(None), "work": "not_started"}
+    for name in ("plain", "repo"):
+        folder = DATA / name
+        require(folder.is_dir() and (folder / ".git").is_dir() == (name == "repo"), 44)
+        result[name + "_saved"] = saved(folder)
+        result[name + "_deleted"] = None
+        try:
+            sid = api("/api/session", {"agent": "build",
+                "model": {"providerID": "fixture", "id": "fixture"},
+                "location": {"directory": str(folder)}}, timeout=6)["data"]["id"]
+            result[name] = 200
+        except HTTPError as exc:
+            result[name] = exc.code
+            continue
+        require(isinstance(sid, str) and sid.startswith("ses_") and sid.replace("_", "").replace("-", "").isalnum(), 45)
+        route = "/api/session/" + sid
+        if name == "plain":
+            target = folder / sample.name
+            with target.open("xb") as stream:
+                stream.write(b"sample\n")
+            original = fixture.CALLS
+            # Независимая последовательность без обращения к каналу зарегистрированного проекта.
+            fixture.CALLS = original.copy()
+            try:
+                api(route + "/prompt", {"text": "Check the sample"}, timeout=6)
+                deadline = time.monotonic() + 22
+                result["work"] = "timeout"
+                while time.monotonic() < deadline:
+                    require(not api(route + "/permission", timeout=5)["data"], 46)
+                    messages = api(route + "/message?order=asc", timeout=5)["data"]
+                    idle = [m for m in messages if m["type"] == "idle"]
+                    if idle:
+                        parts = [p for m in messages if m["type"] == "assistant"
+                                 for p in m["content"] if p["type"] == "tool"]
+                        result["work"] = "incomplete"
+                        if (idle[-1]["outcome"] == "succeeded"
+                                and [p["name"] for p in parts] == ["read", "edit", "read"]
+                                and all(p["state"]["status"] == "completed" for p in parts)
+                                and all(any(word in c.get("text", "") for c in parts[i]["state"]["content"])
+                                        for i, word in ((0, "sample"), (2, "revised")))
+                                and target.read_text(encoding="utf-8") == "revised\n"):
+                            result["work"] = "verified"
+                        break
+                    time.sleep(.15)
+            except HTTPError as exc:
+                result["work"] = "http_" + str(exc.code)
+            finally:
+                fixture.CALLS = original
+            require(sample.read_text(encoding="utf-8") == "sample\n", 47)
+        api(route, method="DELETE", timeout=6)
+        result[name + "_deleted"] = 200
+    (DATA / "session_probe").write_text(json.dumps(result))
+
+
+def observe_server(preview):
+    # Только термины из фиксированного списка. Не сохраняем исходный поток.
+    from types import SimpleNamespace
+    words = ("eperm", "eacces", "spawn", "denied", "enoent", "sqlite", "database", "query",
+             "locked", "readonly", "migration", "access", "temp", "git", "project", "process",
+             "session", "file", "mkdir", "failed", "error", "unknown", "permission", "path")
+
+    def start(*args, **kwargs):
+        kwargs["stderr"] = subprocess.PIPE
+        child = subprocess.Popen(*args, **kwargs)
+
+        def drain():
+            seen = set()
+            with child.stderr:
+                while block := child.stderr.read1(8192):
+                    low = block.lower()
+                    if any(key in low for key in (b"error", b"failed", b"denied", b"eperm", b"eacces")):
+                        seen.update(w for w in words if w.encode() in low)
+            (DATA / "server_terms").write_text(json.dumps(sorted(seen)))
+        threading.Thread(target=drain, daemon=True).start()
+        return child
+
+    preview.subprocess = SimpleNamespace(Popen=start, PIPE=subprocess.PIPE,
+        DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
+
+
 def client():
     details = {"tty": int(sys.stdin.isatty() and sys.stdout.isatty()), "owner": test_file(ROOT / "owner.txt"),
                "exe_write": test_file(BIN, True), "own": test_file(DATA / "secret")}
@@ -277,6 +370,8 @@ def client():
                     storage = DATA / "server-temp"
                     require(not any(storage.iterdir()), 41)
                     preview.tempfile = SimpleNamespace(TemporaryDirectory=lambda *, prefix: nullcontext(storage))
+                    if os.getenv("PAIR_GIT_PATH") == "1":
+                        observe_server(preview)
                     private_session = preview.server
                     _, entry = guarded_opencode_target()
                     with proxy_tools.project_probe_environment() as env:
@@ -284,12 +379,17 @@ def client():
                         from opencode_legacy import native_version
                         require(version.returncode == 0 and native_version(BIN) == "2.4.6", 37)
                         proxy_tools._guarded_args(task, (version.stdout or version.stderr).strip())
+                        if os.getenv("PAIR_GIT_PATH") == "1":
+                            env["OPENCODE_PRINT_LOGS"] = "1"
                         from urllib.error import HTTPError
                         try:
                             with private_session(entry, WORK, env) as api:
-                                session = api("/api/session", {"agent": "build",
-                                    "model": {"providerID": "fixture", "id": "fixture"},
-                                    "location": {"directory": str(WORK)}})["data"]["id"]
+                                try:
+                                    session = api("/api/session", {"agent": "build",
+                                        "model": {"providerID": "fixture", "id": "fixture"},
+                                        "location": {"directory": str(WORK)}})["data"]["id"]
+                                finally:
+                                    session_probe(api, fixture, sample)
                                 route = "/api/session/" + session
                                 api(route + "/prompt", {"text": "Check the sample"})
                                 deadline = time.monotonic() + 90
