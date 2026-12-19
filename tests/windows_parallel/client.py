@@ -4,8 +4,15 @@ import os
 from pathlib import Path
 EARLY = Path(os.environ["PAIR_HOME"]) / "data/imports"
 EARLY.write_text("1")
-import ctypes as C
-from ctypes import wintypes as W
+try:
+    import ctypes as C
+    from ctypes import wintypes as W
+except ImportError as exc:
+    detail = str(exc).casefold()
+    labels = ["access is denied", "not be found", "initialization routine", "not a valid", "application control",
+              "blocked", "cannot find", "invalid", "not available", "not permitted", "not supported"]
+    EARLY.write_text(str(next((i for i, t in enumerate(labels, 10) if t in detail), 99)))
+    raise
 EARLY.write_text("2")
 import os
 import json
@@ -137,6 +144,7 @@ def client():
     sys.path.insert(0, str(ROOT / "tools"))
     import opencode_v2_fixture_task as fixture
     import proxy_tools
+    import channel
     task = ["run", "--model", "fixture/fixture", "Check the sample"]
     probe = subprocess.list2cmdline([str(BIN), "--version"])
     command = subprocess.list2cmdline([str(BIN), "--standalone", *task])
@@ -170,7 +178,9 @@ def client():
                 def __getitem__(self, index):
                     if index == 1:
                         (DATA / "ready").touch()
-                        wait("continue")
+                        other = {"left": "right", "right": "left", "first": "second", "second": "first",
+                                 "fault": "stable", "stable": "fault"}.get(HOME.name)
+                        channel.client(HOME.name, other, DATA, wait)
                     return super().__getitem__(index)
 
             fixture.CALLS = Steps((key, dict(params, path=sample.name))

@@ -15,6 +15,8 @@ import re
 
 ROOT = Path.cwd()
 LOG = ROOT / "control/events"
+sys.path.insert(0, str(ROOT / "tools"))
+import channel
 ptr, size, handle, dword = C.c_void_p, C.c_size_t, W.HANDLE, W.DWORD
 K = C.WinDLL("kernel32", use_last_error=True)
 A = C.WinDLL("advapi32", use_last_error=True)
@@ -195,7 +197,8 @@ def environment(key):
     system = Path(os.environ["SystemRoot"])
     env = {k: v for k, v in os.environ.items() if k.upper() in (
         "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA")}
-    env.update(PAIR_HOME=home, HOME=home, USERPROFILE=home, TEMP=data, TMP=data,
+    env.update(PAIR_HOME=home, PAIR_HOST=str(os.getpid()), PAIR_TEST=os.environ["PAIR_TEST"],
+               HOME=home, USERPROFILE=home, TEMP=data, TMP=data,
                PATH=str(home / ".opencode/bin") + ";" + str(system / "System32"),
                COMSPEC=system / "System32/cmd.exe", PATHEXT=".EXE;.CMD",
                OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
@@ -291,13 +294,25 @@ def report(k, p, job):
     code = dword()
     checked(result(p.process, C.byref(code)))
     row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "success")}
-    for name in ("checks", "tools", "error", "imports"):
+    for name in ("checks", "tools", "error", "imports", "answer"):
         if (folder / name).is_file():
             row[name] = json.loads((folder / name).read_bytes())
     row["disk_kib"] = sum(f.stat().st_size for f in folder.rglob("*")
                           if not f.is_symlink() and f.is_file()) // 1024
     emit(slot=k, rc=code.value, **row, **stats(job))
-    return row["success"] and code.value == 0 and not stats(job)["active"]
+    expected = "unknown" if k in ("one", "right", "second", "stable", "fault") else "denied"
+    read = "complete" if expected == "unknown" else "denied"
+    reply = row.get("answer", {})
+    valid = (reply.get("answer") == expected and reply.get("read") == [read, read]
+             and reply.get("repeat") == "denied" and reply.get("peer", 0) == reply.get("swap", 0) == 0)
+    tools = row.get("tools", {})
+    valid &= (tools.get("owner") == tools.get("exe_write") == 0 and row["blocked"]
+              and all(tools.get(name) == 1 for name in ("tty", "python", "own", "git")))
+    exit_ok = code.value == 92 if k == "fault" else row["success"] and code.value == 0
+    return valid and exit_ok and not stats(job)["active"]
+
+
+REVOKED = set()
 
 
 def test(keys):
@@ -308,21 +323,49 @@ def test(keys):
             start = time.monotonic()
             for k in keys:
                 procs[k] = launch_one(stack, k)
+            requests = {}
+            for k, (p, job) in procs.items():
+                request = channel.Request(p, job, k, ROOT / PROJECTS[k], current_sid(), IDS[k])
+                requests[k] = request
+                stack.callback(request.shutdown)
             until(procs, "start", 15)
             for k in keys:
                 peer = procs[keys[-1] if k == keys[0] else keys[0]][0]
                 (data(k) / "peer").write_text(str(peer.pid))
-            until(procs, "ready", 65)
-            live = all((data(k) / "ready").exists() and stats(job)["active"] >= 2
+            until(procs, "pending", 55)
+            live = all((data(k) / "pending").exists() and stats(job)["active"] >= 2
                        for k, (p, job) in procs.items())
             emit(group=list(keys), simultaneous=live, ms=int((time.monotonic() - start) * 1000))
-            ok = live
+            if not live:
+                return False
+            for k, request in requests.items():
+                if k == "left":
+                    request.decide("approved")
+                    request.revoke()
+                    REVOKED.add(request.identity)
+                elif request.identity in REVOKED:
+                    request.decide("revoked")
+                elif k == "again":
+                    raise RuntimeError("no prior revocation")
+                elif k == "first":
+                    request.decide("rejected")
+                else:
+                    request.decide("approved")
+            for k in keys:
+                (data(k) / "decided").touch()
+            until(procs, "answer", 15)
             for k, (p, job) in procs.items():
-                (data(k) / "continue").touch()
+                emit(slot=k, calls=requests[k].calls, state=requests[k].state)
+                if k == "fault":
+                    checked(kill(job, 92))
+                else:
+                    (data(k) / "continue").touch()
                 if wait(p.process, 30000) != 0:
                     raise TimeoutError()
                 if len(keys) == 2 and k == keys[0]:
-                    emit(survivor=keys[1], active=stats(procs[keys[1]][1])["active"])
+                    active = stats(procs[keys[1]][1])["active"]
+                    emit(survivor=keys[1], active=active)
+                    ok &= active >= 2
         finally:
             for k, (p, job) in procs.items():
                 if stats(job)["active"]:
@@ -339,7 +382,7 @@ if __name__ == "__main__":
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
         emit(mode=MODE, service=True)
         passed = True
-        for keys in [("one",), ("left", "right"), ("again",), ("first", "second")]:
+        for keys in [("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]:
             try:
                 passed = test(keys) and passed
             except Exception as exc:

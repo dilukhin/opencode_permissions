@@ -14,7 +14,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 SLOTS = {"one": "solo", "left": "alpha", "right": "beta", "again": "alpha",
-         "first": "shared", "second": "shared"}
+         "first": "shared", "second": "shared", "fault": "gamma", "stable": "delta"}
 
 
 def sid(name):
@@ -72,7 +72,7 @@ def setup(root, account, name, mode):
     tools.mkdir()
     access(tools, SLOTS)
     for f in [*src.glob("*.py"), src / "config_data.json", src / "tests/opencode_v2_fixture_task.py",
-              HERE / "client.py"]:
+              HERE / "client.py", HERE / "channel.py"]:
         shutil.copyfile(f, tools / f.name)
     # Одна копия среды Python с разрешением чтения для всех экземпляров опыта.
     base = Path(sys.base_prefix)
@@ -83,6 +83,11 @@ def setup(root, account, name, mode):
     for folder in ("Lib", "DLLs"):
         shutil.copytree(base / folder, py / folder, ignore=shutil.ignore_patterns(
             "site-packages", "test", "tests", "__pycache__", "idlelib", "tkinter"))
+    # Библиотеки расширений доступны и рядом с интерпретатором. Только жёсткие ссылки.
+    for f in (py / "DLLs").iterdir():
+        if f.suffix.lower() in (".dll", ".pyd") and not (py / f.name).exists():
+            os.link(f, py / f.name)
+    (py / "python312._pth").write_text(".\nLib\nDLLs\n", encoding="ascii")
     (root / "python.txt").write_text(str(py / "python.exe"), encoding="utf-8")
     (tools / "git.txt").write_text(shutil.which("git.exe"), encoding="utf-8")
     exe = tools / "opencode.exe"
