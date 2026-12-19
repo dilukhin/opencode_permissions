@@ -178,17 +178,14 @@ def terminal(stack, key):
         try:
             while block := reader.read(4096):
                 # Только категории ошибок, без содержимого терминала.
-                for line, code in re.findall(rb"CLIENT_ [a-zA-Z]+ ([0-9]{1,5}) ([0-9]{1,8})", block):
-                    emit(slot=key, client_line=int(line), client_code=int(code))
-                for module in re.findall(rb"(?:loading |import |named .)([A-Za-z_]{2,28})", block):
-                    emit(slot=key, module=module.decode())
-                for code in re.findall(rb"WinError ([0-9]{1,6})", block):
-                    emit(slot=key, winerror=int(code))
-                for mark in ("SOCKS5 preflight failed", "proxy bridge could not start", "PermissionError", "FileNotFoundError", "ModuleNotFoundError", "ImportError",
-                             "OSError", "Access is denied", "DLL load failed", "Fatal Python error", "Traceback", "RuntimeError", "KeyError",
-                             "ValueError", "CLIENT_"):
-                    if mark.encode() in block:
-                        emit(slot=key, console=mark.replace(" ", "_"))
+                markers = ("SOCKS5 preflight failed", "proxy bridge could not start", "EACCES", "EPERM",
+                           "locked", "failed", "error", "denied", "unavailable", "unknown", "timeout",
+                           "spawn", "not found", "open ", "sqlite", "database", "permission", "daemon",
+                           "listen", "connect", "runtime", "mkdir", "create", "migration", "readonly",
+                           "ENOENT", "EADDR", "invalid", "refused", "cache", "os error", "panic", "temp")
+                terms = [word.strip().replace(" ", "_") for word in markers if word.lower().encode() in block.lower()]
+                if terms and key == "one":
+                    emit(slot=key, console=terms)
         except (ValueError, OSError):
             pass
 
@@ -412,7 +409,7 @@ def report(k, p, job):
     code = dword()
     checked(result(p.process, C.byref(code)))
     row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "success")}
-    for name in ("checks", "tools", "error", "answer", "wrapper"):
+    for name in ("checks", "tools", "error", "answer", "wrapper", "version"):
         if (folder / name).is_file():
             row[name] = json.loads((folder / name).read_bytes())
     row["disk_kib"] = sum(f.stat().st_size for f in folder.rglob("*")

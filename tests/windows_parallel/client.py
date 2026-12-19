@@ -103,12 +103,17 @@ def client():
                                   b"fixture" in p.stdout and b"common.txt" in p.stdout))
             details[label + "_rc"] = p.returncode
             if label == "git" and p.returncode:
+                direct = subprocess.run([git, "--git-dir=.git", "--work-tree=.", "status", "--short", "--branch"],
+                                        capture_output=True, timeout=12)
+                details["explicit_git"] = direct.returncode
                 cases = (b"dubious ownership", b"permission denied", b"access is denied", b"not a git repository",
                          b"could not", b"cannot", b"unable", b"invalid")
                 details["git_error"] = next((index for index, key in enumerate(cases, 1)
                                              if key in p.stderr.lower()), 0)
                 details["git_location"] = [t.decode() for t in (b"config", b"worktree", b"repository", b"index",
-                                             b".git", b"attributes", b"ignore", b"programdata", b"directory")
+                                             b".git", b"attributes", b"ignore", b"programdata", b"directory", b"access", b"stat", b"read", b"write",
+                                             b"nul", b"open", b"program files", b"temp", b"failed", b"file", b"global",
+                                             b"getcwd", b"unable", b"handle", b"create", b"safe", b"attribute")
                                            if t in p.stderr.lower()]
         except OSError as exc:
             details[label] = -exc.winerror
@@ -160,6 +165,15 @@ def client():
         check_bridge(env)
         launches.append(argv)
 
+    def version_result(frame, event, value):
+        if event == "return" and frame.f_code is proxy_tools.run.__code__ and value is not None:
+            sys.setprofile(None)
+            output = (value.stderr + value.stdout).lower()
+            terms = ("access", "denied", "permission", "error", "failed", "mkdir", "read", "write",
+                     "spawn", "eacces", "eperm", "enoent", "open", "cache", "directory", "2.4.6", "panic",
+                     "file", "not found", "database", "temp", "sqlite", "init", "runtime", "invalid")
+            (DATA / "version").write_text(json.dumps([value.returncode, [t for t in terms if t in output]]))
+    sys.setprofile(version_result)
     sys.addaudithook(audit)
     os.environ["AGENT_TOOLCHAIN_SOCKS_HOST"] = "127.0.0.1"
     with socket.socket() as unavailable:
