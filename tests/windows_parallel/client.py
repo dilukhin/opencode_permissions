@@ -264,12 +264,12 @@ def client():
                     # Штатный проверочный сервер обёртки. Запуск из Python отделяет
                     # создание сервера от внутреннего запуска процесса самим OpenCode.
                     from setup_inventory import guarded_opencode_target
-                    from setup_project_preview import server
+                    from setup_project_preview import server as private_session
                     _, entry = guarded_opencode_target()
                     with proxy_tools.project_probe_environment() as env:
                         version = proxy_tools.run([*entry, "--version"], env=env, timeout=12)
                         require(version.returncode == 0 and version.stdout.strip() == "2.4.6", 37)
-                        with server(entry, WORK, env) as api:
+                        with private_session(entry, WORK, env) as api:
                             session = api("/api/session", {"agent": "build",
                                 "model": {"providerID": "fixture", "id": "fixture"},
                                 "location": {"directory": str(WORK)}})["data"]["id"]
@@ -311,7 +311,7 @@ if __name__ == "__main__":
         import traceback
         frame = traceback.extract_tb(exc.__traceback__)[-1]
         print("CLIENT_", type(exc).__name__, frame.lineno, getattr(exc, "winerror", 0), flush=True)
-        (DATA / "error").write_text(json.dumps({"line": frame.lineno, "error": type(exc).__name__,
+        (DATA / "error").write_text(json.dumps({"line": frame.lineno, "module": Path(frame.filename).name, "error": type(exc).__name__,
              "code": getattr(exc, "winerror", None) or (exc.args[0] if exc.args and type(exc.args[0]) is int else 0)}))
         sys.exit(2)
 
