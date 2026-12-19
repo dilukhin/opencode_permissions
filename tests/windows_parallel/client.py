@@ -100,6 +100,11 @@ def client():
     except OSError as exc:
         details["self_handles"] = -int(exc.winerror or exc.errno)
     git = (ROOT / "tools/git.txt").read_text(encoding="utf-8")
+    if os.getenv("PAIR_GIT_PATH") == "1":
+        import shutil
+        found = shutil.which("git.exe", path=os.environ["PATH"])
+        details["git_found"] = int(bool(found) and Path(found).samefile(git))
+        require(details["git_found"] == 1, 42)
     for label, args in (("python", [sys.executable, "-I", "-B", "-S", "-c", "print(42)"]),
                         ("git", [git, "-c", "safe.directory=" + WORK.as_posix(), "status", "--short", "--branch"])):
         try:

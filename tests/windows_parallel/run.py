@@ -118,7 +118,7 @@ def setup(root, account, name, mode):
         for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
                      "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
             (data / item).mkdir(parents=True)
-        if mode in ("control_server", "restricted_server"):
+        if mode.removesuffix("_git") in ("control_server", "restricted_server"):
             (data / "server-temp").mkdir()
         if mode == "container":
             base_dir = data / "LOCALAPPDATA/Packages" / packages[k]
@@ -134,6 +134,8 @@ def setup(root, account, name, mode):
 
 
 def evaluate(events, mode):
+    git_on_path = mode.endswith("_git")
+    mode = mode.removesuffix("_git")
     # Отличаем завершённое измерение с отказом от ошибки самого стенда.
     rows = {e["slot"]: e for e in events if "rc" in e}
     removed = {e["slot"] for e in events if e.get("remove_profile") == 0}
@@ -155,6 +157,8 @@ def evaluate(events, mode):
     pairs = {tuple(e["startup"]) for e in events if e.get("native_overlap")}
     complete &= {("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")} == pairs
     for key, row in rows.items():
+        if git_on_path:
+            match &= row.get("tools", {}).get("git_found") == 1
         native = row.get("native", {})
         complete &= set(native) == {"read", "handles", "stop", "dacl"}
         own = key in ("one", "again")
@@ -167,7 +171,7 @@ def evaluate(events, mode):
                          for k in ("app_read", "app_handles", "app_stop", "app_acl"))
     functional = events[-1].get("functional") is True
     print("MEASURE", json.dumps(dict(observed=complete, expected_access=match, jobs=functional,
-                                    deployment=False, mode=mode)), flush=True)
+                                    deployment=False, mode=mode, git_on_path=git_on_path)), flush=True)
     if not complete or not match or events[-1].get("finished") is not True:
         return False
     if mode in ("control", "control_server"):
@@ -190,7 +194,8 @@ def evaluate(events, mode):
 
 def main(mode):
     if (os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
-            or mode not in ("control", "container", "restricted", "restricted_log", "restricted_server", "control_server") or C.sizeof(C.c_void_p) != 8):
+            or mode not in ("control", "container", "restricted", "restricted_log", "restricted_server", "control_server",
+                            "restricted_server_git", "control_server_git") or C.sizeof(C.c_void_p) != 8):
         raise SystemExit(2)
     system = Path(os.environ["SystemRoot"])
     sc = system / "System32/sc.exe"

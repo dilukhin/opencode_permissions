@@ -206,6 +206,12 @@ def environment(key):
                OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
                GIT_CONFIG_GLOBAL=ROOT / "tools/gitconfig", GIT_OPTIONAL_LOCKS="0",
                AGENT_TOOLCHAIN_DATA_DIR=data / "toolchain")
+    if GIT_PATH:
+        git = Path((ROOT / "tools/git.txt").read_text(encoding="utf-8"))
+        if not git.is_absolute() or git.name.lower() != "git.exe" or not git.is_file():
+            raise ValueError("git")
+        env["PATH"] += ";" + str(git.parent)
+        env["PAIR_GIT_PATH"] = "1"
     if PRIVATE_SERVER:
         env["PAIR_PRIVATE_SERVER"] = "1"
     if PRINT_LOGS:
@@ -546,6 +552,9 @@ if __name__ == "__main__":
         if not current_sid().startswith("S-1-5-80-") or not os.getenv("PAIR_TEST", "").startswith("PairTest"):
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
+        GIT_PATH = MODE in ("control_server_git", "restricted_server_git")
+        if GIT_PATH:
+            MODE = MODE.removesuffix("_git")
         PRINT_LOGS = MODE == "restricted_log"
         PRIVATE_SERVER = MODE in ("control_server", "restricted_server")
         if PRINT_LOGS or PRIVATE_SERVER:
@@ -553,7 +562,7 @@ if __name__ == "__main__":
         if (roots_ok([ROOT / "alpha", ROOT / "alpha/.git"])
                 or roots_ok([ROOT / "alpha", ROOT / "alpha"])):
             raise ValueError("overlap")
-        emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER)
+        emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER, git_on_path=GIT_PATH)
         passed = True
         for keys in [("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]:
             try:
