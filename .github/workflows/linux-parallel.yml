@@ -1,0 +1,46 @@
+name: Linux parallel isolation
+on:
+  pull_request:
+    paths:
+      - 'tests/linux_parallel/**'
+      - '.github/workflows/linux-parallel.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+        mode: [control, owner, service]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: dilukhin/agent-toolchain
+          ref: 2857683b4c03074e3b5719192146db51e69ac0ea
+          path: downstream
+          persist-credentials: false
+      - name: Подготовить одноразовый стенд
+        run: |
+          set -eu
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          if ! test -x /usr/bin/bwrap; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y --no-install-recommends bubblewrap
+          fi
+          /usr/bin/bwrap --version
+          test -e /sys/fs/cgroup/cgroup.controllers
+          curl --fail --silent --show-error --location https://github.com/anomalyco/opencode/releases/download/v2.4.6/opencode-linux-x64.tar.gz -o "$RUNNER_TEMP/fixture.tar.gz"
+          cd "$RUNNER_TEMP"
+          echo "fea03236fe825c9fcdebe879dc227d88031580656769fb38742ccdd7cce90fa9  fixture.tar.gz" | sha256sum -c -
+          mkdir fixture84
+          tar -xzf fixture.tar.gz -C fixture84
+          test -x fixture84/opencode
+      - name: Сравнить проекты и экземпляры
+        run: /usr/bin/python3 -I -B tests/linux_parallel/run.py ${{ matrix.mode }}
