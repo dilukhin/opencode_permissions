@@ -70,8 +70,10 @@ def main(binary, version):
                 run_task(api, project, "candidate")
 
         if version == "2.4.6":
-            from observe_save import exercise
+            from observe_save import exercise, sample
+            from branch_trial import exercise_branch
             exercise(binary, project, env, config, provider, ready)
+            exercise_branch(binary, plugin, provider, ready, sample)
 
 
 if __name__ == "__main__":
