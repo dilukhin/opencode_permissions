@@ -210,6 +210,43 @@ def environment(key):
     return C.create_unicode_buffer("\0".join(sorted((f"{k}={v}" for k, v in env.items()), key=str.upper)) + "\0\0")
 
 
+def token_acl(token, sid):
+    # Доступ к новым объектам получает сам экземпляр и его координатор.
+    acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{current_sid()})(A;;GA;;;{sid})"
+    sd, dacl = ptr(), ptr()
+    checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
+    try:
+        read_acl = api(A, "GetSecurityDescriptorDacl", W.BOOL, ptr, ptr, ptr, ptr)
+        checked(read_acl(sd, C.byref(W.BOOL()), C.byref(dacl), C.byref(W.BOOL())))
+        write = api(A, "SetTokenInformation", W.BOOL, handle, C.c_int, ptr, dword)
+        checked(write(token, 6, C.byref(dacl), C.sizeof(dacl)))
+    finally:
+        local_free(sd)
+
+
+def allow_station(user, station, stack, sid):
+    # Только собственная невидимая станция службы. Без доступа к другим рабочим столам.
+    read = api(user, "GetUserObjectSecurity", W.BOOL, handle, ptr, ptr, dword, ptr)
+    write = api(user, "SetUserObjectSecurity", W.BOOL, handle, ptr, ptr)
+    render = api(A, "ConvertSecurityDescriptorToStringSecurityDescriptorW", W.BOOL, ptr, dword, dword, ptr, ptr)
+    info = dword(4)
+    previous = C.create_string_buffer(16384)
+    checked(read(station, C.byref(info), previous, len(previous), C.byref(dword())))
+    text = W.LPWSTR()
+    checked(render(previous, 1, info, C.byref(text), None))
+    try:
+        acl = text.value + f"(A;;0x20023;;;{sid})"
+    finally:
+        local_free(C.cast(text, ptr))
+    sd = ptr()
+    checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
+    try:
+        checked(write(station, C.byref(info), sd))
+        stack.callback(lambda: checked(write(station, C.byref(info), previous)))
+    finally:
+        local_free(sd)
+
+
 def desktop(stack, key):
     # Отдельный рабочий стол на автоматически созданной станции одноразовой службы.
     user = C.WinDLL("user32", use_last_error=True)
@@ -220,6 +257,7 @@ def desktop(stack, key):
     checked(info(current(), 2, name, C.sizeof(name), C.byref(dword())))
     if not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
         raise RuntimeError("station")
+    allow_station(user, current(), stack, IDS[key])
     sd = ptr()
     acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{current_sid()})(A;;GA;;;{IDS[key]})S:(ML;;NW;;;LW)"
     checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
@@ -275,6 +313,7 @@ def launch_one(stack, key):
             entries[i] = Entry(sid, 0)
         checked(restrict(src, 1, 0, None, 0, None, 5, entries, C.byref(token)))
         stack.callback(release, token)
+        token_acl(token, IDS[key])
     job = job_new(None, None)
     checked(job)
     stack.callback(release, job)
@@ -301,6 +340,38 @@ def launch_one(stack, key):
         terminate(proc.process, 1)
         raise
     return proc, job
+
+
+def observe(key, job):
+    # Проверяем образ и маркер именно дочернего OpenCode, пока локальная модель ждёт ответа.
+    ids = C.create_string_buffer(8 + 128 * 8)
+    checked(job_get(job, 3, ids, len(ids), None))
+    count = dword.from_buffer(ids, 4).value
+    if not 1 <= count <= 128 or dword.from_buffer(ids).value != count:
+        raise ValueError("count")
+    open_process = api(K, "OpenProcess", handle, dword, W.BOOL, dword)
+    path_of = api(K, "QueryFullProcessImageNameW", W.BOOL, handle, dword, W.LPWSTR, ptr)
+    memory = api(K, "K32GetProcessMemoryInfo", W.BOOL, handle, ptr, dword)
+    common = ROOT / "tools/opencode.exe"
+    private = resident = found = 0
+    for pid in (size * count).from_buffer(ids, 8):
+        process = open_process(0x410, False, pid)
+        checked(process)
+        try:
+            path = C.create_unicode_buffer(2048)
+            checked(path_of(process, 0, path, C.byref(dword(len(path)))))
+            counters = C.create_string_buffer(80)
+            checked(memory(process, counters, len(counters)))
+            resident += size.from_buffer(counters, 16).value
+            private += size.from_buffer(counters, 72).value
+            if Path(path.value).samefile(common):
+                verify(process, MODE, IDS[key])
+                found += 1
+        finally:
+            release(process)
+    emit(slot=key, opencode=found, processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
+    if found < 1:
+        raise ValueError("image")
 
 
 def stats(job):
@@ -330,7 +401,7 @@ def report(k, p, job):
     code = dword()
     checked(result(p.process, C.byref(code)))
     row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "success")}
-    for name in ("checks", "tools", "error", "answer"):
+    for name in ("checks", "tools", "error", "answer", "wrapper"):
         if (folder / name).is_file():
             row[name] = json.loads((folder / name).read_bytes())
     row["disk_kib"] = sum(f.stat().st_size for f in folder.rglob("*")
@@ -374,6 +445,8 @@ def test(keys):
             emit(group=list(keys), simultaneous=live, ms=int((time.monotonic() - start) * 1000))
             if not live:
                 return False
+            for k, (_, job) in procs.items():
+                observe(k, job)
             for k, request in requests.items():
                 if k == "left":
                     request.decide("approved")

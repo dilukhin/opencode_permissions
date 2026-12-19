@@ -104,6 +104,11 @@ def client():
             details[label + "_rc"] = p.returncode
         except OSError as exc:
             details[label] = -exc.winerror
+    try:
+        import ctypes
+        details["ctypes"] = 1
+    except ImportError:
+        details["ctypes"] = 0
     (DATA / "tools").write_text(json.dumps(details))
     global socket
     import socket
@@ -111,7 +116,6 @@ def client():
     sys.path.insert(0, str(ROOT / "tools"))
     import opencode_v2_fixture_task as fixture
     import proxy_tools
-    import channel
     class SocksFixture(socketserver.BaseRequestHandler):
         """Только локальная проверка одного фиктивного назначения. Нет пересылки."""
         def handle(self):
@@ -169,6 +173,7 @@ def client():
                         (DATA / "ready").touch()
                         other = {"left": "right", "right": "left", "first": "second", "second": "first",
                                  "fault": "stable", "stable": "fault"}.get(HOME.name)
+                        import channel
                         channel.client(HOME.name, other, DATA, wait)
                     return super().__getitem__(index)
 
@@ -181,7 +186,9 @@ def client():
                 config.write_text(json.dumps({"provider": provider, "permission": {
                     "*": "deny", "read": {sample.name: "allow"}, "edit": {sample.name: "allow"}
                 }}), encoding="utf-8")
-                require(proxy_tools.launch("opencode", task, guarded=True) == 0, 33)
+                code = proxy_tools.launch("opencode", task, guarded=True)
+                (DATA / "wrapper").write_text(json.dumps([code, len(launches)]))
+                require(code == 0, 33)
                 require(launches == [probe, command] and server.checked.is_set(), 34)
                 require(sample.read_text(encoding="utf-8") == "revised\n", 35)
                 (DATA / "success").touch()
