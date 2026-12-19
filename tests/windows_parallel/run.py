@@ -118,6 +118,10 @@ def setup(root, account, name, mode):
         for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
                      "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
             (data / item).mkdir(parents=True)
+        if mode == "container":
+            base_dir = data / "LOCALAPPDATA/Packages" / packages[k]
+            for part in ("AC/Temp", "TempState", "LocalState", "LocalCache", "LocalCache/Local/Temp"):
+                (base_dir / part).mkdir(parents=True)
         (data / "toolchain/log/proxy-tools.log").touch()
         for marker in ("secret", "channel", "history", "always", "result"):
             (data / marker).write_bytes(b"fixture")
@@ -156,7 +160,7 @@ def evaluate(events, mode):
 
 def main(mode):
     if (os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
-            or mode not in ("control", "container", "restricted") or C.sizeof(C.c_void_p) != 8):
+            or mode not in ("control", "container", "restricted", "restricted_log") or C.sizeof(C.c_void_p) != 8):
         raise SystemExit(2)
     system = Path(os.environ["SystemRoot"])
     sc = system / "System32/sc.exe"

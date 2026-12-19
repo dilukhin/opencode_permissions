@@ -93,6 +93,12 @@ def client():
     (DATA / "start").touch()
     wait("peer")
     check_peer()
+    try:
+        h = _winapi.OpenProcess(64, False, os.getpid())
+        _winapi.CloseHandle(h)
+        details["self_handles"] = 1
+    except OSError as exc:
+        details["self_handles"] = -int(exc.winerror or exc.errno)
     git = (ROOT / "tools/git.txt").read_text(encoding="utf-8")
     for label, args in (("python", [sys.executable, "-I", "-B", "-S", "-c", "print(42)"]),
                         ("git", [git, "-c", "safe.directory=" + WORK.as_posix(), "status", "--short", "--branch"])):
@@ -163,6 +169,26 @@ def client():
     command = subprocess.list2cmdline([str(BIN), "--standalone", *task])
     launches = []
 
+    def check_native():
+        # Только возможность открытия уже запущенной контрольной программы.
+        deadline = time.monotonic() + 6
+        marker = DATA / "probe_id"
+        while time.monotonic() < deadline:
+            if marker.is_file():
+                pid = int(marker.read_text())
+                result = {}
+                for name, mask in (("read", 16), ("handles", 64), ("stop", 1), ("dacl", 0x40000)):
+                    try:
+                        h = _winapi.OpenProcess(mask, False, pid)
+                    except OSError as exc:
+                        result[name] = 0 if exc.winerror == 5 else -1
+                    else:
+                        _winapi.CloseHandle(h)
+                        result[name] = 1
+                (DATA / "native").write_text(json.dumps(result))
+                return
+            time.sleep(.02)
+
     def audit(event, args):
         if event != "subprocess.Popen":
             return
@@ -171,6 +197,7 @@ def client():
         require(env["ALL_PROXY"] == "socks5://127.0.0.1:" + os.environ["AGENT_TOOLCHAIN_SOCKS_PORT"], 16)
         check_bridge(env)
         if not launches:
+            threading.Thread(target=check_native, daemon=True).start()
             (DATA / "armed").touch()
             wait("launch")
         launches.append(argv)
@@ -183,7 +210,8 @@ def client():
                      "spawn", "eacces", "eperm", "enoent", "open", "cache", "directory", "2.4.6", "panic",
                      "file", "not found", "database", "temp", "sqlite", "init", "runtime", "invalid",
                      "programdata", "localappdata", "appdata", "windows", "users", "bun", "nul", "tmp",
-                     "packages", "cache", "opencode.exe", "denied", "syscall", "access", "local", "pair-test")
+                     "packages", "opencode.exe", "syscall", "local", "pair-test", "tempstate", "localcache",
+                     "localstate", "appcontainer", "tempdir", "tempfile", "low", "tmpdir", "ac/temp")
             (DATA / "version").write_text(json.dumps([value.returncode, [t for t in terms if t in output]]))
     sys.setprofile(version_result)
     sys.addaudithook(audit)

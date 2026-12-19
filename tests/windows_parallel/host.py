@@ -184,7 +184,7 @@ def terminal(stack, key):
                            "listen", "connect", "runtime", "mkdir", "create", "migration", "readonly",
                            "ENOENT", "EADDR", "invalid", "refused", "cache", "os error", "panic", "temp")
                 terms = [word.strip().replace(" ", "_") for word in markers if word.lower().encode() in block.lower()]
-                if terms and key == "one":
+                if key == "one" and ("error" in terms or "EPERM" in terms):
                     emit(slot=key, console=terms)
         except (ValueError, OSError):
             pass
@@ -206,6 +206,9 @@ def environment(key):
                OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
                GIT_CONFIG_GLOBAL=ROOT / "tools/gitconfig", GIT_OPTIONAL_LOCKS="0",
                AGENT_TOOLCHAIN_DATA_DIR=data / "toolchain")
+    if PRINT_LOGS:
+        # Только в отдельном сравнительном задании. Сырые сообщения терминала не выводим.
+        env["OPENCODE_PRINT_LOGS"] = "1"
     for k in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
         env[k] = data / k
     return C.create_unicode_buffer("\0".join(sorted((f"{k}={v}" for k, v in env.items()), key=str.upper)) + "\0\0")
@@ -409,7 +412,7 @@ def report(k, p, job):
     code = dword()
     checked(result(p.process, C.byref(code)))
     row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "diagnostic", "success")}
-    for name in ("checks", "tools", "error", "answer", "wrapper", "version"):
+    for name in ("checks", "tools", "error", "answer", "wrapper", "version", "native"):
         if (folder / name).is_file():
             row[name] = json.loads((folder / name).read_bytes())
     row["disk_kib"] = sum(f.stat().st_size for f in folder.rglob("*")
@@ -477,6 +480,10 @@ def test(keys):
                     try:
                         observed = {k: observe(k, job) for k, (_, job) in procs.items()}
                         if all(stats(job)["active"] >= 2 for p, job in procs.values()):
+                            for k, other in zip(keys, reversed(keys)):
+                                marker = data(k) / "probe_id"
+                                marker.with_suffix(".tmp").write_text(str(observed[other][0]))
+                                marker.with_suffix(".tmp").rename(marker)
                             emit(startup=list(keys), native_overlap=True)
                             break
                     except (OSError, ValueError):
@@ -537,10 +544,13 @@ if __name__ == "__main__":
         if not current_sid().startswith("S-1-5-80-") or not os.getenv("PAIR_TEST", "").startswith("PairTest"):
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
+        PRINT_LOGS = MODE == "restricted_log"
+        if PRINT_LOGS:
+            MODE = "restricted"
         if (roots_ok([ROOT / "alpha", ROOT / "alpha/.git"])
                 or roots_ok([ROOT / "alpha", ROOT / "alpha"])):
             raise ValueError("overlap")
-        emit(mode=MODE, service=True, overlap_refused=True)
+        emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS)
         passed = True
         for keys in [("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]:
             try:
