@@ -149,13 +149,35 @@ def evaluate(events, mode):
         complete &= set(tests) == required
         match &= all(value == int(mode == "control" or shared and name in ("tree", "git"))
                      for name, value in tests.items())
+    # Отсутствие результата, другой код ошибки или исчезнувший процесс не доказывают отказ.
+    pairs = {tuple(e["startup"]) for e in events if e.get("native_overlap")}
+    complete &= {("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")} == pairs
+    for key, row in rows.items():
+        native = row.get("native", {})
+        complete &= set(native) == {"read", "handles", "stop", "dacl"}
+        own = key in ("one", "again")
+        match &= all(v == int(mode == "control" or own) for v in native.values())
+        match &= row["blocked"] and row.get("tools", {}).get("owner") == 0
+        match &= row.get("tools", {}).get("exe_write") == 0
+        if row.get("ready") and not own:
+            expected = int(mode == "control")
+            match &= all(row.get("answer", {}).get(k) == expected
+                         for k in ("app_read", "app_handles", "app_stop", "app_acl"))
     functional = events[-1].get("functional") is True
     print("MEASURE", json.dumps(dict(observed=complete, expected_access=match, jobs=functional,
                                     deployment=False, mode=mode)), flush=True)
+    if not complete or not match or events[-1].get("finished") is not True:
+        return False
     if mode == "control":
-        return complete and match and functional
-    # Отказы фиксируются, а допуск к рабочему режиму у стенда отсутствует.
-    return complete and events[-1].get("finished") is True
+        return functional
+    if not functional:
+        # Принимаем как измерение только воспроизводимый отказ самой программы
+        # либо обёртки после реального старта. Ошибка стенда остаётся ошибкой.
+        if not all(row.get("wrapper") in ([1, 2], [78, 1]) and row.get("diagnostic")
+                   and not row["ready"] and not row["success"] for row in rows.values()):
+            return False
+        print("::warning::Два процесса запустились, но до задания с моделью не дошли. Приёмка не пройдена.")
+    return True
 
 
 def main(mode):
