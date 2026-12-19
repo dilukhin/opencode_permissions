@@ -5,7 +5,27 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "downstream"))
+sys.path.insert(0, str(ROOT))
+from setup_manifest import empty_manifest
+from setup_workspace_trust import (_change, canonical_state_dir, observe_workspace,
+                                   REGISTRY_NAME, WorkspaceTrustProvider)
+from tools.workspace_trust import match_workspace_trust_fact
+
+
+def permitted(project):
+    try:
+        observed = observe_workspace(str(project))
+        fact = WorkspaceTrustProvider().lookup(observed)
+        result = match_workspace_trust_fact(fact, observed)
+        return result["matched"] and "git_read" in result["scopes"]
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def identity(path, directory=False):
@@ -46,6 +66,9 @@ def status(project, executable, reference, env, *, decision, operation):
     clean.update(PATH=str(executable.parent), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                  GIT_ATTR_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_DIR=str(project / ".git"),
                  GIT_WORK_TREE=str(project), LC_ALL="C")
+    # Не используем сохранённый результат lookup. Отзыв до повторного чтения должен сработать.
+    if not permitted(project):
+        return None
     result = subprocess.run(
         [str(executable), "--no-pager", "--no-optional-locks", "status", "--short", *options[operation]],
         cwd=project, env=clean, shell=False, stdin=subprocess.DEVNULL, capture_output=True,
@@ -56,6 +79,17 @@ def status(project, executable, reference, env, *, decision, operation):
 
 
 def exercise_context(project, git, plain):
+    # Только в испытании подставляем системные каталоги новой пустой установки.
+    with patch.dict(os.environ, {k: plain[k] for k in ("XDG_STATE_HOME", "LOCALAPPDATA")}):
+        state = canonical_state_dir()
+        if not state.resolve().is_relative_to(project.parent / "home"):
+            raise AssertionError("Состояние за пределами одноразового каталога")
+        state.mkdir(parents=True, exist_ok=False)
+        (state / "manifest.json").write_text(json.dumps(empty_manifest()), encoding="utf-8")
+        exercise_registry(project, git, plain, state)
+
+
+def exercise_registry(project, git, plain, state):
     # Эталон получен сразу после создания пустого проекта на чистом исполнителе CI.
     executable = Path(git).resolve(strict=True)
     reference = snapshot(project, executable)
@@ -69,12 +103,6 @@ def exercise_context(project, git, plain):
     dirty = dict(plain, PATH=str(project), GIT_DIR=str(project / "absent"),
                  GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="status.showUntrackedFiles",
                  GIT_CONFIG_VALUE_0="no")
-    for operation, prefix in (("short", []), ("branch", [b"## sample-branch"])):
-        rows = status(project, executable, reference, dirty, decision="allow", operation=operation)
-        if rows != prefix + [b"?? sample.txt"] or identity(index) != before:
-            raise AssertionError("Не совпали данные Git или изменился индекс")
-    sample.unlink()
-
     blocked = 0
 
     def reject(decision="allow", operation="branch", expected=reference):
@@ -85,6 +113,18 @@ def exercise_context(project, git, plain):
         if value is not None:
             raise AssertionError("Ожидался отказ до запуска")
         blocked += 1
+
+    reject()
+    _change(state, "add", str(project), ["test"])
+    reject()
+    _change(state, "update", str(project), ["git_read"])
+    if not permitted(project):
+        raise AssertionError("Нет ожидаемого разрешения на чтение Git")
+    for operation, prefix in (("short", []), ("branch", [b"## sample-branch"])):
+        rows = status(project, executable, reference, dirty, decision="allow", operation=operation)
+        if rows != prefix + [b"?? sample.txt"] or identity(index) != before:
+            raise AssertionError("Не совпали данные Git или изменился индекс")
+    sample.unlink()
 
     for effect in ("ask", "deny", None):
         reject(decision=effect)
@@ -109,5 +149,31 @@ def exercise_context(project, git, plain):
             config.write_bytes(original)
     if snapshot(project, executable) != reference or identity(index) != before:
         raise AssertionError("Исходное состояние не восстановлено")
-    print(json.dumps({"fixed_git_calls": 2, "blocked_before_launch": blocked,
+    # Новый каталог по старому адресу не должен получить право прежнего проекта.
+    old = project.with_name("previous")
+    project.rename(old)
+    try:
+        project.mkdir()
+        if permitted(project):
+            raise AssertionError("Доверие перешло на другой каталог")
+        project.rmdir()
+    finally:
+        old.rename(project)
+    if not permitted(project):
+        raise AssertionError("Исходный каталог не распознан")
+    registry = state / REGISTRY_NAME
+    valid = registry.read_bytes()
+    try:
+        registry.write_bytes(b"{")
+        reject()
+    finally:
+        registry.write_bytes(valid)
+    if not permitted(project):
+        raise AssertionError("Не восстановлено исходное доверие")
+    _change(state, "remove", str(project))
+    reject()
+    if permitted(project):
+        raise AssertionError("Доверие сохранилось после отзыва")
+    print(json.dumps({"fixed_git_calls": 2, "revocation_checked": True, "replacement_blocked": True,
+                      "blocked_before_launch": blocked,
                       "index_unchanged": True, "deployment_authorized": False}), flush=True)
