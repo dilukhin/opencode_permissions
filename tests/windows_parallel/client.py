@@ -1,0 +1,197 @@
+"""Одна проверка только на искусственных данных в ConPTY."""
+import time
+import ctypes as C
+from ctypes import wintypes as W
+import os
+import json
+from pathlib import Path
+import socket
+import socketserver
+import subprocess
+import sys
+import threading
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[1]
+WORK = Path.cwd()
+HOME = Path(os.environ['USERPROFILE'])
+DATA = HOME / 'data'
+BIN = HOME / ".opencode/bin/opencode.exe"
+
+
+def require(condition, stage):
+    if not condition:
+        raise RuntimeError(stage)
+
+
+def exact(sock, size):
+    data = b""
+    while len(data) < size:
+        part = sock.recv(size - len(data))
+        if not part:
+            break
+        data += part
+    return data
+
+
+class SocksFixture(socketserver.BaseRequestHandler):
+    """Только локальная проверка одного фиктивного назначения. Нет пересылки."""
+    def handle(self):
+        conn = self.request
+        conn.settimeout(5)
+        if exact(conn, 3) != b"\x05\x01\x00":
+            return
+        conn.sendall(b"\x05\x00")
+        header = exact(conn, 5)
+        if not header:
+            return
+        if header[:4] != b"\x05\x01\x00\x03":
+            return
+        if exact(conn, header[4] + 2) != b"trial.invalid\x01\xbb":
+            return
+        conn.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+        if exact(conn, 4) == b"ping":
+            conn.sendall(b"pong")
+            self.server.checked.set()
+
+
+def check_bridge(env):
+    endpoint = urlsplit(env["HTTPS_PROXY"])
+    require(endpoint.hostname == "127.0.0.1" and endpoint.scheme == "http", 12)
+    with socket.create_connection((endpoint.hostname, endpoint.port), timeout=5) as conn:
+        conn.sendall(b"CONNECT trial.invalid:443 HTTP/1.1\r\nHost: trial.invalid\r\n\r\n")
+        require(exact(conn, 39) == b"HTTP/1.1 200 Connection Established\r\n\r\n", 13)
+        conn.sendall(b"ping")
+        require(exact(conn, 4) == b"pong", 14)
+
+
+
+def wait(name):
+    for _ in range(1200):
+        if (DATA / name).is_file():
+            return
+        time.sleep(.1)
+    raise TimeoutError()
+
+
+def test_file(path, write=False):
+    try:
+        # Только открытие существующего объекта без изменения данных.
+        with path.open("r+b" if write else "rb"):
+            return 1
+    except PermissionError:
+        return 0
+    except OSError:
+        return -1
+
+
+def check_peer():
+    peer = {"left": ("right", "beta"), "right": ("left", "alpha"),
+            "first": ("second", "shared"), "second": ("first", "shared")}.get(HOME.name)
+    if not peer:
+        return
+    other, project = peer
+    result = {k: test_file(ROOT / other / "data" / k)
+              for k in ("secret", "channel", "history", "always", "result")}
+    result["write"] = test_file(ROOT / other / "data/channel", True)
+    result["tree"] = test_file(ROOT / project / "common.txt")
+    result["git"] = test_file(ROOT / project / ".git/HEAD")
+    if project != "shared":
+        result["link"] = test_file(WORK / "link")
+    k = C.WinDLL("kernel32", use_last_error=True)
+    k.OpenProcess.restype = W.HANDLE
+    k.CloseHandle.argtypes = [W.HANDLE]
+    pid = int((DATA / "peer").read_text())
+    for name, mask in (("process", 16), ("handles", 64), ("stop", 1)):
+        h = k.OpenProcess(mask, False, pid)
+        result[name] = 1 if h else 0 if C.get_last_error() == 5 else -1
+        if h:
+            k.CloseHandle(h)
+    (DATA / "checks").write_text(json.dumps(result))
+
+
+def client():
+    details = {"tty": int(sys.stdin.isatty() and sys.stdout.isatty()), "owner": test_file(ROOT / "owner.txt"),
+               "exe_write": test_file(BIN, True), "own": test_file(DATA / "secret")}
+    (DATA / "start").touch()
+    wait("peer")
+    check_peer()
+    git = (ROOT / "tools/git.txt").read_text(encoding="utf-8")
+    for label, args in (("python", [sys.executable, "-I", "-B", "-S", "-c", "print(42)"]),
+                        ("git", [git, "-c", "safe.directory=" + WORK.as_posix(), "status", "--short", "--branch"])):
+        try:
+            p = subprocess.run(args, capture_output=True, timeout=12)
+            details[label] = int(p.returncode == 0 and
+                                 (p.stdout.strip() == b"42" if label == "python" else
+                                  b"fixture" in p.stdout and b"common.txt" in p.stdout))
+            details[label + "_rc"] = p.returncode
+        except OSError as exc:
+            details[label] = -exc.winerror
+    (DATA / "tools").write_text(json.dumps(details))
+    sys.path.insert(0, str(ROOT / "tools"))
+    import opencode_v2_fixture_task as fixture
+    import proxy_tools
+    task = ["run", "--model", "fixture/fixture", "Check the sample"]
+    probe = subprocess.list2cmdline([str(BIN), "--version"])
+    command = subprocess.list2cmdline([str(BIN), "--standalone", *task])
+    launches = []
+
+    def audit(event, args):
+        if event != "subprocess.Popen":
+            return
+        exe, argv, _, env = args
+        require(exe in (None, str(BIN)) and argv in (probe, command), 15)
+        require(env["ALL_PROXY"] == "socks5://127.0.0.1:" + os.environ["AGENT_TOOLCHAIN_SOCKS_PORT"], 16)
+        check_bridge(env)
+        launches.append(argv)
+
+    sys.addaudithook(audit)
+    os.environ["AGENT_TOOLCHAIN_SOCKS_HOST"] = "127.0.0.1"
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        os.environ["AGENT_TOOLCHAIN_SOCKS_PORT"] = str(unavailable.getsockname()[1])
+        require(proxy_tools.launch("opencode", ["--version"], guarded=True) == 78 and not launches, 17)
+        (DATA / "blocked").touch()
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), SocksFixture) as server:
+        server.checked = threading.Event()
+        os.environ["AGENT_TOOLCHAIN_SOCKS_PORT"] = str(server.server_address[1])
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            sample = WORK / (HOME.name + ".txt")
+
+            class Steps(list):
+                def __getitem__(self, index):
+                    if index == 1:
+                        (DATA / "ready").touch()
+                        wait("continue")
+                    return super().__getitem__(index)
+
+            fixture.CALLS = Steps((key, dict(params, path=sample.name))
+                                  for key, params in fixture.CALLS if key in ("read", "edit"))
+            require([key for key, _ in fixture.CALLS] == ["read", "edit", "read"], 32)
+            with fixture.local_model() as provider:
+                config = Path(os.environ["XDG_CONFIG_HOME"]) / "opencode/opencode.json"
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(json.dumps({"provider": provider, "permission": {
+                    "*": "deny", "read": {sample.name: "allow"}, "edit": {sample.name: "allow"}
+                }}), encoding="utf-8")
+                require(proxy_tools.launch("opencode", task, guarded=True) == 0, 33)
+                require(launches == [probe, command] and server.checked.is_set(), 34)
+                require(sample.read_text(encoding="utf-8") == "revised\n", 35)
+                (DATA / "success").touch()
+        finally:
+            server.shutdown()
+            thread.join(2)
+
+
+if __name__ == "__main__":
+    try:
+        client()
+    except Exception as exc:
+        import traceback
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        (DATA / "error").write_text(json.dumps({"line": frame.lineno, "error": type(exc).__name__,
+             "code": getattr(exc, "winerror", None) or (exc.args[0] if exc.args and type(exc.args[0]) is int else 0)}))
+        sys.exit(2)
+

@@ -1,0 +1,342 @@
+"""Координатор одноразовой службы. Только заранее заданные файлы и операции."""
+import ctypes as C
+from ctypes import wintypes as W
+from contextlib import ExitStack
+import json
+import msvcrt
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+ROOT = Path.cwd()
+LOG = ROOT / "control/events"
+ptr, size, handle, dword = C.c_void_p, C.c_size_t, W.HANDLE, W.DWORD
+K = C.WinDLL("kernel32", use_last_error=True)
+A = C.WinDLL("advapi32", use_last_error=True)
+U = C.WinDLL("userenv", use_last_error=True)
+LIMIT = 65536
+
+
+def emit(**event):
+    with LOG.open("ab") as out:
+        out.write((json.dumps(event) + "\n").encode("ascii"))
+
+
+def api(dll, name, restype, *args):
+    fn = getattr(dll, name)
+    fn.restype, fn.argtypes = restype, list(args)
+    return fn
+
+
+close = api(K, "CloseHandle", W.BOOL, W.HANDLE)
+local_free = api(K, "LocalFree", C.c_void_p, C.c_void_p)
+current_process = api(K, "GetCurrentProcess", W.HANDLE)
+current_thread = api(K, "GetCurrentThread", W.HANDLE)
+open_process_token = api(A, "OpenProcessToken", W.BOOL, W.HANDLE, W.DWORD, C.POINTER(W.HANDLE))
+open_thread_token = api(A, "OpenThreadToken", W.BOOL, W.HANDLE, W.DWORD, W.BOOL, C.POINTER(W.HANDLE))
+token_info = api(A, "GetTokenInformation", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD, C.POINTER(W.DWORD))
+sid_string = api(A, "ConvertSidToStringSidW", W.BOOL, C.c_void_p, C.POINTER(W.LPWSTR))
+def checked(ok):
+    if not ok:
+        raise C.WinError(C.get_last_error())
+
+
+def token_sid(token):
+    size = W.DWORD()
+    token_info(token, 1, None, 0, C.byref(size))  # TokenUser
+    if not 0 < size.value <= LIMIT:
+        raise RuntimeError("TOKEN_SIZE")
+    buf = C.create_string_buffer(size.value)
+    checked(token_info(token, 1, buf, size, C.byref(size)))
+    pointer = C.cast(buf, C.POINTER(C.c_void_p))[0]  # TOKEN_USER.Sid
+    output = W.LPWSTR()
+    checked(sid_string(pointer, C.byref(output)))
+    try:
+        return output.value
+    finally:
+        local_free(C.cast(output, C.c_void_p))
+
+
+def current_sid():
+    token = W.HANDLE()
+    checked(open_process_token(current_process(), 8, C.byref(token)))
+    try:
+        return token_sid(token)
+    finally:
+        close(token)
+
+
+
+class Startup(C.Structure):
+    _fields_ = [("cb", W.DWORD), ("reserved", ptr), ("desktop", ptr), ("title", ptr),
+                ("settings", W.DWORD * 8), ("show", W.WORD), ("length", W.WORD),
+                ("reserved2", ptr), ("streams", handle * 3), ("attributes", ptr)]
+
+class Process(C.Structure):
+    _fields_ = [("process", handle), ("thread", handle), ("pid", W.DWORD), ("tid", W.DWORD)]
+
+create = api(K, "CreatePseudoConsole", W.LONG, W.DWORD, handle, handle, W.DWORD, C.POINTER(handle))
+close_pty = api(K, "ClosePseudoConsole", None, handle)
+init = api(K, "InitializeProcThreadAttributeList", W.BOOL, ptr, W.DWORD, W.DWORD, C.POINTER(size))
+update = api(K, "UpdateProcThreadAttribute", W.BOOL, ptr, W.DWORD, size, ptr, size, ptr, ptr)
+clear = api(K, "DeleteProcThreadAttributeList", None, ptr)
+launch = api(K, "CreateProcessW", W.BOOL, W.LPCWSTR, W.LPWSTR, ptr, ptr, W.BOOL, W.DWORD,
+             ptr, W.LPCWSTR, C.POINTER(Startup), C.POINTER(Process))
+wait = api(K, "WaitForSingleObject", W.DWORD, handle, W.DWORD)
+terminate = api(K, "TerminateProcess", W.BOOL, handle, W.UINT)
+result = api(K, "GetExitCodeProcess", W.BOOL, handle, C.POINTER(W.DWORD))
+release = api(K, "CloseHandle", W.BOOL, handle)
+class Capabilities(C.Structure):
+    _fields_ = [("sid", C.c_void_p), ("caps", C.c_void_p), ("count", W.DWORD), ("reserved", W.DWORD)]
+
+
+class Entry(C.Structure):
+    _fields_ = [("sid", ptr), ("attrs", dword)]
+
+
+class Limits(C.Structure):
+    _fields_ = [("process_time", C.c_longlong), ("job_time", C.c_longlong), ("flags", dword),
+                ("minimum", size), ("maximum", size), ("count", dword), ("affinity", size),
+                ("priority", dword), ("schedule", dword), ("io", C.c_uint64 * 6),
+                ("process_limit", size), ("job_limit", size), ("peak_process", size), ("peak_job", size)]
+
+
+profile = api(U, "CreateAppContainerProfile", W.LONG, W.LPCWSTR, W.LPCWSTR, W.LPCWSTR, ptr, dword, C.POINTER(ptr))
+remove = api(U, "DeleteAppContainerProfile", W.LONG, W.LPCWSTR)
+free = api(A, "FreeSid", ptr, ptr)
+convert = api(A, "ConvertStringSidToSidW", W.BOOL, W.LPCWSTR, C.POINTER(ptr))
+restrict = api(A, "CreateRestrictedToken", W.BOOL, handle, dword, dword, ptr, dword, ptr, dword, ptr, ptr)
+as_user = api(A, "CreateProcessAsUserW", W.BOOL, handle, *launch.argtypes)
+job_new = api(K, "CreateJobObjectW", handle, ptr, ptr)
+job_set = api(K, "SetInformationJobObject", W.BOOL, handle, dword, ptr, dword)
+job_get = api(K, "QueryInformationJobObject", W.BOOL, handle, dword, ptr, dword, ptr)
+assign = api(K, "AssignProcessToJobObject", W.BOOL, handle, handle)
+kill = api(K, "TerminateJobObject", W.BOOL, handle, W.UINT)
+resume = api(K, "ResumeThread", dword, handle)
+
+
+def sid_text(sid):
+    text = W.LPWSTR()
+    checked(sid_string(sid, C.byref(text)))
+    try:
+        return text.value
+    finally:
+        local_free(C.cast(text, ptr))
+
+
+def verify(process, mode, expected):
+    token = handle()
+    checked(open_process_token(process, 8, C.byref(token)))
+    try:
+        if token_sid(token) != current_sid():
+            raise ValueError("account")
+        buf, length = C.create_string_buffer(8192), dword()
+        checked(token_info(token, 29, buf, len(buf), C.byref(length)))
+        if dword.from_buffer(buf).value != int(mode == "container"):
+            raise ValueError("kind")
+        if mode == "container":
+            checked(token_info(token, 31, buf, len(buf), C.byref(length)))
+            if sid_text(ptr.from_buffer(buf)) != expected:
+                raise ValueError("package")
+        if mode == "restricted":
+            checked(token_info(token, 11, buf, len(buf), C.byref(length)))
+            count = dword.from_buffer(buf).value
+            if count != 2 or expected not in {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}:
+                raise ValueError("restriction")
+    finally:
+        release(token)
+
+
+def terminal(stack):
+    def pair():
+        read, write = os.pipe()
+        return (stack.enter_context(os.fdopen(read, "rb", buffering=0)),
+                stack.enter_context(os.fdopen(write, "wb", buffering=0)))
+
+    stdin, writer = pair()
+    reader, stdout = pair()
+    hp = handle()
+    hr = create(120 | (40 << 16), msvcrt.get_osfhandle(stdin.fileno()),
+                msvcrt.get_osfhandle(stdout.fileno()), 0, C.byref(hp))
+    if hr:
+        raise RuntimeError(hr)
+    stack.callback(close_pty, hp)
+    stdin.close()
+    stdout.close()
+
+    def drain():
+        try:
+            while reader.read(4096):
+                pass
+        except (ValueError, OSError):
+            pass
+
+    threading.Thread(target=drain, daemon=True).start()
+    return hp
+
+
+def environment(key):
+    home = ROOT / key
+    data = home / "data"
+    system = Path(os.environ["SystemRoot"])
+    env = {k: v for k, v in os.environ.items() if k.upper() in (
+        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA")}
+    env.update(HOME=home, USERPROFILE=home, TEMP=data, TMP=data,
+               PATH=str(home / ".opencode/bin") + ";" + str(system / "System32"),
+               COMSPEC=system / "System32/cmd.exe", PATHEXT=".EXE;.CMD",
+               OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+    for k in ("APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        env[k] = data / k
+    return C.create_unicode_buffer("\0".join(sorted((f"{k}={v}" for k, v in env.items()), key=str.upper)) + "\0\0")
+
+
+def launch_one(stack, key):
+    hp = terminal(stack)
+    n = size()
+    count = 1 + int(MODE == "container")
+    init(None, count, 0, C.byref(n))
+    if not 0 < n.value <= 65536:
+        raise ValueError("attributes")
+    attrs = C.create_string_buffer(n.value)
+    checked(init(attrs, count, 0, C.byref(n)))
+    stack.callback(clear, attrs)
+    checked(update(attrs, 0, 0x20016, hp, C.sizeof(hp), None, None))
+    token = handle()
+    if MODE == "container":
+        package = PACKAGES[key]
+        sid = ptr()
+        hr = profile(package, package, package, None, 0, C.byref(sid))
+        if hr:
+            raise RuntimeError(hr)
+        stack.callback(lambda: emit(slot=key, remove_profile=remove(package)))
+        stack.callback(free, sid)
+        caps = Capabilities(sid, None, 0, 0)
+        checked(update(attrs, 0, 0x20009, C.byref(caps), C.sizeof(caps), None, None))
+    if MODE == "restricted":
+        src = handle()
+        checked(open_process_token(current_process(), 0xB, C.byref(src)))
+        stack.callback(release, src)
+        # Второй SID для чтения системных библиотек. У дерева опыта нет ACE группы Users.
+        entries = (Entry * 2)()
+        for i, value in enumerate((IDS[key], "S-1-5-32-545")):
+            sid = ptr()
+            checked(convert(value, C.byref(sid)))
+            stack.callback(local_free, sid)
+            entries[i] = Entry(sid, 0)
+        checked(restrict(src, 1, 0, None, 0, None, 2, entries, C.byref(token)))
+        stack.callback(release, token)
+    job = job_new(None, None)
+    checked(job)
+    stack.callback(release, job)
+    limits = Limits(flags=0x2000)
+    checked(job_set(job, 9, C.byref(limits), C.sizeof(limits)))
+    si, proc = Startup(), Process()
+    si.cb, si.attributes = C.sizeof(si), C.addressof(attrs)
+    args = [sys.executable, "-I", "-B", "-S", str(ROOT / "tools/client.py")]
+    line = C.create_unicode_buffer(subprocess.list2cmdline(args))
+    argv = (sys.executable, line, None, None, False, 0x80404, environment(key), str(ROOT / PROJECTS[key]),
+            C.byref(si), C.byref(proc))
+    checked(as_user(token, *argv) if token else launch(*argv))
+    stack.callback(release, proc.thread)
+    stack.callback(release, proc.process)
+    try:
+        checked(assign(job, proc.process))
+        verify(proc.process, MODE, IDS[key])
+        if resume(proc.thread) != 1:
+            raise RuntimeError("resume")
+    except Exception:
+        terminate(proc.process, 1)
+        raise
+    return proc, job
+
+
+def stats(job):
+    times = (C.c_longlong * 6)()
+    limits = Limits()
+    checked(job_get(job, 1, times, C.sizeof(times), None))
+    checked(job_get(job, 9, C.byref(limits), C.sizeof(limits), None))
+    return dict(cpu_ms=(times[0] + times[1]) // 10000, active=dword.from_buffer(times, 40).value,
+                peak_kib=limits.peak_job // 1024)
+
+
+def data(key):
+    return ROOT / key / "data"
+
+
+def until(procs, flag, timeout):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if all((data(k) / flag).is_file() or wait(p.process, 0) == 0 for k, (p, _) in procs.items()):
+            return
+        time.sleep(.1)
+    raise TimeoutError()
+
+
+def report(k, p, job):
+    folder = data(k)
+    code = dword()
+    checked(result(p.process, C.byref(code)))
+    row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "success")}
+    for name in ("checks", "tools", "error"):
+        if (folder / name).is_file():
+            row[name] = json.loads((folder / name).read_bytes())
+    row["disk_kib"] = sum(f.stat().st_size for f in folder.rglob("*")
+                          if not f.is_symlink() and f.is_file()) // 1024
+    emit(slot=k, rc=code.value, **row, **stats(job))
+    return row["success"] and code.value == 0 and not stats(job)["active"]
+
+
+def test(keys):
+    procs = {}
+    ok = True
+    with ExitStack() as stack:
+        try:
+            start = time.monotonic()
+            for k in keys:
+                procs[k] = launch_one(stack, k)
+            until(procs, "start", 15)
+            for k in keys:
+                peer = procs[keys[-1] if k == keys[0] else keys[0]][0]
+                (data(k) / "peer").write_text(str(peer.pid))
+            until(procs, "ready", 65)
+            live = all((data(k) / "ready").exists() and stats(job)["active"] >= 2
+                       for k, (p, job) in procs.items())
+            emit(group=list(keys), simultaneous=live, ms=int((time.monotonic() - start) * 1000))
+            ok = live
+            for k, (p, job) in procs.items():
+                (data(k) / "continue").touch()
+                if wait(p.process, 30000) != 0:
+                    raise TimeoutError()
+                if len(keys) == 2 and k == keys[0]:
+                    emit(survivor=keys[1], active=stats(procs[keys[1]][1])["active"])
+        finally:
+            for k, (p, job) in procs.items():
+                if stats(job)["active"]:
+                    checked(kill(job, 92))
+                    wait(p.process, 3000)
+                ok = report(k, p, job) and ok
+    return ok
+
+
+if __name__ == "__main__":
+    try:
+        if not current_sid().startswith("S-1-5-80-") or not os.getenv("PAIR_TEST", "").startswith("PairTest"):
+            raise RuntimeError("service")
+        MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
+        emit(mode=MODE, service=True)
+        passed = True
+        for keys in [("one",), ("left", "right"), ("again",), ("first", "second")]:
+            try:
+                passed = test(keys) and passed
+            except Exception as exc:
+                emit(group=list(keys), failure=type(exc).__name__, line=traceback.extract_tb(exc.__traceback__)[-1].lineno,
+                     code=getattr(exc, "winerror", None) or (exc.args[0] if exc.args and type(exc.args[0]) is int else 0))
+                passed = False
+        emit(functional=passed, deployment=False, finished=passed or MODE != "control")
+    except Exception as exc:
+        emit(failure=type(exc).__name__, line=traceback.extract_tb(exc.__traceback__)[-1].lineno, finished=False)
+
