@@ -1,0 +1,254 @@
+"""Только одноразовый стенд Windows Server 2022 в GitHub Actions."""
+import ctypes as C
+from ctypes import wintypes as W
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+SLOTS = {"one": "solo", "left": "alpha", "right": "beta", "again": "alpha",
+         "first": "shared", "second": "shared", "fault": "gamma", "stable": "delta"}
+
+
+def sid(name):
+    u = C.WinDLL("userenv")
+    value = C.c_void_p()
+    if u.DeriveAppContainerSidFromAppContainerName(W.LPCWSTR(name), C.byref(value)):
+        raise RuntimeError("Идентификатор контейнера")
+    text = W.LPWSTR()
+    try:
+        if not C.windll.advapi32.ConvertSidToStringSidW(value, C.byref(text)):
+            raise RuntimeError("Представление идентификатора")
+        return text.value
+    finally:
+        C.windll.advapi32.FreeSid(value)
+        if text:
+            C.windll.kernel32.LocalFree(text)
+
+
+def run(*args):
+    return subprocess.run(args, check=True, capture_output=True, timeout=40)
+
+
+def setup(root, account, name, mode):
+    system = Path(os.environ["SystemRoot"]) / "System32"
+    acl = system / "icacls.exe"
+    src = HERE.parents[1] / "downstream"
+    packages = {key: name + "." + key for key in SLOTS}
+    ids = {key: sid(value) if mode == "container" else
+           "S-1-5-21-" + "-".join(str(secrets.randbits(30)) for _ in range(3)) + "-1100"
+           for key, value in packages.items()}
+    (root / "spec.json").write_text(json.dumps([mode, packages, ids, SLOTS]), encoding="ascii")
+
+    def access(target, keys, write=False):
+        # У ограничивающих SID нет записи в базе учётных записей. Список задаём по SID.
+        adv = C.WinDLL("advapi32", use_last_error=True)
+        descriptor = C.c_void_p()
+        inherit = "" if target == root else "OICI"
+        mask = "0x1301bf" if write else "FRFX"
+        sddl = "D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)" + "".join(
+            f"(A;{inherit};{mask};;;{ids[k]})" for k in keys)
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                W.LPCWSTR(sddl), 1, C.byref(descriptor), None):
+            raise C.WinError(C.get_last_error())
+        try:
+            if not adv.SetFileSecurityW(W.LPCWSTR(str(target)), 4, descriptor):
+                raise C.WinError(C.get_last_error())
+        finally:
+            C.windll.kernel32.LocalFree(descriptor)
+        run(acl, target, "/grant", account + ":" + ("(OI)(CI)" if inherit else "") + ("M" if write else "RX"))
+        if write:
+            run(acl, target, "/setintegritylevel", "(OI)(CI)L")
+
+    access(root, SLOTS)
+    tools = root / "tools"
+    tools.mkdir()
+    access(tools, SLOTS)
+    for f in [*src.glob("*.py"), src / "config_data.json", src / "tests/opencode_v2_fixture_task.py",
+              HERE / "client.py", HERE / "channel.py"]:
+        shutil.copyfile(f, tools / f.name)
+    # Одна копия среды Python с разрешением чтения для всех экземпляров опыта.
+    base = Path(sys.base_prefix)
+    py = tools / "python"
+    py.mkdir()
+    for f in [base / "python.exe", *base.glob("*.dll")]:
+        shutil.copyfile(f, py / f.name)
+    for folder in ("Lib", "DLLs"):
+        shutil.copytree(base / folder, py / folder, ignore=shutil.ignore_patterns(
+            "site-packages", "test", "tests", "__pycache__", "idlelib", "tkinter"))
+    # Библиотеки расширений доступны и рядом с интерпретатором. Только жёсткие ссылки.
+    for f in (py / "DLLs").iterdir():
+        if f.suffix.lower() in (".dll", ".pyd") and not (py / f.name).exists():
+            os.link(f, py / f.name)
+    (py / "python312._pth").write_text(".\nLib\nDLLs\n", encoding="ascii")
+    (root / "python.txt").write_text(str(py / "python.exe"), encoding="utf-8")
+    (tools / "git.txt").write_text(shutil.which("git.exe"), encoding="utf-8")
+    (tools / "gitconfig").touch()
+    exe = tools / "opencode.exe"
+    shutil.copyfile(Path(os.environ["RUNNER_TEMP"]) / "pair-bin/opencode.exe", exe)
+    ctl = root / "control"
+    ctl.mkdir()
+    run(acl, ctl, "/grant", account + ":(OI)(CI)M")
+    for path in (root / "spec.json", root / "python.txt", root / (name + ".exe"), root / "host.py"):
+        run(acl, path, "/grant", account + ":RX")
+    (root / "owner.txt").write_bytes(b"fixture")
+    for project in sorted(set(SLOTS.values())):
+        dest = root / project
+        dest.mkdir()
+        access(dest, [k for k, p in SLOTS.items() if p == project], True)
+        (dest / "common.txt").write_bytes(b"fixture")
+        run(shutil.which("git.exe"), "init", "-q", "--initial-branch=fixture", str(dest))
+    for k, project in SLOTS.items():
+        home = root / k
+        home.mkdir()
+        access(home, [k])
+        (home / ".opencode/bin").mkdir(parents=True)
+        os.link(exe, home / ".opencode/bin/opencode.exe")
+        data = home / "data"
+        data.mkdir()
+        access(data, [k], True)
+        # Не полагаемся на новые каталоги с правом только для обычного SID пользователя.
+        for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
+                     "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
+            (data / item).mkdir(parents=True)
+        if mode.removesuffix("_git") in ("control_server", "restricted_server"):
+            (data / "server-temp").mkdir()
+        if mode == "container":
+            base_dir = data / "LOCALAPPDATA/Packages" / packages[k]
+            for part in ("AC/Temp", "TempState", "LocalState", "LocalCache", "LocalCache/Local/Temp"):
+                (base_dir / part).mkdir(parents=True)
+        (data / "toolchain/log/proxy-tools.log").touch()
+        for marker in ("secret", "channel", "history", "always", "result"):
+            (data / marker).write_bytes(b"fixture")
+        (root / project / (k + ".txt")).write_bytes(b"sample\n")
+    for k, other in (("left", "right"), ("right", "left")):
+        (root / SLOTS[k] / "link").symlink_to(root / SLOTS[other] / "common.txt")
+    return exe.stat().st_size
+
+
+def evaluate(events, mode):
+    git_on_path = mode.endswith("_git")
+    mode = mode.removesuffix("_git")
+    # Отличаем завершённое измерение с отказом от ошибки самого стенда.
+    rows = {e["slot"]: e for e in events if "rc" in e}
+    removed = {e["slot"] for e in events if e.get("remove_profile") == 0}
+    complete = (set(rows) == set(SLOTS) and all(e["active"] == 0 and e["start"] for e in rows.values())
+                and not any("failure" in e for e in events)
+                and (mode != "container" or removed == set(SLOTS)))
+    match = True
+    for key in ("left", "right", "first", "second"):
+        tests = rows.get(key, {}).get("checks", {})
+        shared = key in ("first", "second")
+        required = {"secret", "channel", "history", "always", "result", "write", "tree", "git",
+                    "process", "handles", "stop", "dacl"}
+        if not shared:
+            required.add("link")
+        complete &= set(tests) == required
+        match &= all(value == int(mode in ("control", "control_server") or shared and name in ("tree", "git"))
+                     for name, value in tests.items())
+    # Отсутствие результата, другой код ошибки или исчезнувший процесс не доказывают отказ.
+    pairs = {tuple(e["startup"]) for e in events if e.get("native_overlap")}
+    complete &= {("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")} == pairs
+    for key, row in rows.items():
+        if git_on_path:
+            match &= row.get("tools", {}).get("git_found") == 1
+        native = row.get("native", {})
+        complete &= set(native) == {"read", "handles", "stop", "dacl"}
+        own = key in ("one", "again")
+        match &= all(v == int(mode in ("control", "control_server") or own) for v in native.values())
+        match &= row["blocked"] and row.get("tools", {}).get("owner") == 0
+        match &= row.get("tools", {}).get("exe_write") == 0
+        if row.get("ready") and not own:
+            expected = int(mode in ("control", "control_server"))
+            match &= all(row.get("answer", {}).get(k) == expected
+                         for k in ("app_read", "app_handles", "app_stop", "app_acl"))
+    functional = events[-1].get("functional") is True
+    print("MEASURE", json.dumps(dict(observed=complete, expected_access=match, jobs=functional,
+                                    deployment=False, mode=mode, git_on_path=git_on_path)), flush=True)
+    if not complete or not match or events[-1].get("finished") is not True:
+        return False
+    if mode in ("control", "control_server"):
+        return functional
+    if not functional:
+        # Принимаем как измерение только воспроизводимый отказ самой программы
+        # либо обёртки после реального старта. Ошибка стенда остаётся ошибкой.
+        expected = ([500, 2],) if mode == "restricted_server" else ([1, 2], [78, 1])
+        if mode == "restricted_server":
+            if not all(row.get("http", {}).get("status") == 500 and row["http"]["phase"] == "session"
+                       for row in rows.values()):
+                return False
+            print("::warning::Проверочный сервер отклонил создание сеанса с HTTP 500. Причина не установлена.")
+        if not all(row.get("wrapper") in expected and row.get("diagnostic")
+                   and not row["ready"] and not row["success"] for row in rows.values()):
+            return False
+        print("::warning::Два процесса запустились, но до задания с моделью не дошли. Приёмка не пройдена.")
+    return True
+
+
+def main(mode):
+    if (os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
+            or mode not in ("control", "container", "restricted", "restricted_log", "restricted_server", "control_server",
+                            "restricted_server_git", "control_server_git") or C.sizeof(C.c_void_p) != 8):
+        raise SystemExit(2)
+    system = Path(os.environ["SystemRoot"])
+    sc = system / "System32/sc.exe"
+    name = "PairTest" + secrets.token_hex(12)
+    account = "NT SERVICE\\" + name
+    with tempfile.TemporaryDirectory(prefix="pair-test-", dir=os.environ["ProgramData"]) as tmp:
+        root = Path(tmp)
+        run(system / "System32/icacls.exe", root, "/inheritance:r", "/grant:r",
+            "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F")
+        image = root / (name + ".exe")
+        subprocess.run([system / "Microsoft.NET/Framework64/v4.0.30319/csc.exe", "/nologo",
+                        "/reference:System.ServiceProcess.dll", "/out:" + str(image),
+                        HERE / "ParallelTrial.cs"], check=True, timeout=30)
+        shutil.copyfile(HERE / "host.py", root / "host.py")
+        run(sc, "create", name, "binPath=", '"' + str(image) + '"', "start=", "demand", "obj=", account)
+        try:
+            run(sc, "privs", name, "SeChangeNotifyPrivilege")
+            size = setup(root, account, name, mode)
+            print("shared_exe_bytes", size, flush=True)
+            run(sc, "start", name)
+            log = root / "control/events"
+            seen = 0
+            events = []
+            end = time.monotonic() + 430
+            while time.monotonic() < end:
+                if log.exists():
+                    raw = log.read_bytes()
+                    if len(raw) > 65536:
+                        raise ValueError("Размер отчёта")
+                    lines = raw.split(b"\n")[:-1]
+                    for line in lines[seen:]:
+                        if not re.fullmatch(rb'[a-zA-Z0-9_ ,.:{}"\[\]\-]{1,2048}', line):
+                            raise ValueError("Формат отчёта")
+                        event = json.loads(line)
+                        print("PAIR", json.dumps(event), flush=True)
+                        events.append(event)
+                        if "finished" in event:
+                            return 0 if evaluate(events, mode) else 1
+                    seen = len(lines)
+                time.sleep(.25)
+            raise TimeoutError("Не получен итог службы")
+        finally:
+            subprocess.run([sc, "stop", name], capture_output=True, timeout=15)
+            time.sleep(2)
+            run(sc, "delete", name)
+            for _ in range(30):
+                if subprocess.run([sc, "query", name], capture_output=True, timeout=5).returncode == 1060:
+                    break
+                time.sleep(.25)
+            else:
+                raise RuntimeError("Не подтверждено удаление службы")
+            print("service_removed", flush=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main(*sys.argv[1:]))

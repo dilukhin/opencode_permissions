@@ -1,0 +1,40 @@
+name: Windows parallel isolation
+on:
+  pull_request:
+    paths:
+      - 'tests/windows_parallel/**'
+      - '.github/workflows/windows-parallel.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [control, restricted, container, restricted_log, control_server, restricted_server, control_server_git, restricted_server_git]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@v6
+        with:
+          repository: dilukhin/agent-toolchain
+          ref: 2857683b4c03074e3b5719192146db51e69ac0ea
+          path: downstream
+          persist-credentials: false
+      - name: Проверить архив OpenCode 2.4.6
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'opencode.zip'
+          Invoke-WebRequest 'https://github.com/anomalyco/opencode/releases/download/v2.4.6/opencode-windows-x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad') { throw 'Неверная сумма архива' }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'pair-bin')
+      - name: Сравнить одноразовые запуски
+        run: python -I -B -X utf8 tests/windows_parallel/run.py ${{ matrix.mode }}
