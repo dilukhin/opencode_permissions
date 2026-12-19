@@ -48,6 +48,36 @@ try {
   context.app.version = "2.4.6"
   await candidate.setup(context)
   assert.equal(installs, 1)
+  const registry = "workspace-trust.json"
+  for (const action of ["edit", "write", "apply_patch", "apply-patch"]) {
+    for (const name of [registry, "/home/user/state/" + registry, "C:\\State\\WORKSPACE-TRUST.JSON",
+                        registry + ".lock", registry + ":stream", registry + ". "]) {
+      assert.equal(await decision(action, {}, ["example.py", name], "allow"), "deny")
+      assert.equal(await decision(action, {filePath: name}, ["example.py"]), "deny")
+      assert.equal(await decision(action, {path: name}, ["example.py"], "allow"), "deny")
+    }
+    assert.equal(await decision(action, {}, [], "allow"), "ask")
+    assert.equal(await decision(action, {}, [registry], "deny"), "deny")
+  }
+  for (const agent of ["build", "plan"]) {
+    for (const verb of ["add", "update", "remove", "list"]) {
+      const cmd = "toolchainctl workspace-trust " + verb
+      for (const effect of ["allow", "ask", "deny"]) {
+        const event = {...base, agent, action: "shell", resources: [cmd], effect}
+        await hooks.evaluate(event)
+        assert.equal(event.effect, effect === "deny" ? "deny" : "ask")
+      }
+    }
+    const mixed = {...base, agent, action: "edit", resources: ["x", registry], effect: "allow"}
+    await hooks.evaluate(mixed)
+    assert.equal(mixed.effect, "deny")
+  }
+  assert.equal(await decision("shell", {command: "echo fixture > " + registry}, ["echo fixture"], "allow"), "deny")
+  assert.equal(await decision("shell", {}, ["git reset --hard", ""], "allow"), "deny")
+  assert.equal(await decision("edit", {}, ["sample.env", ""], "allow"), "deny")
+  assert.equal(await decision("write", {}, ["workspace-trust.json.example"], "ask"), "ask")
+  deniedRead = false
+  assert.equal(await decision("edit", {path: "example.py"}, ["example.py"]), "allow")
   for (const mode of ["short", "branch"]) {
     const cmd = mode === "short" ? "git status --short" : "git status --short --branch"
     assert.equal(await decision("shell", {command: cmd}, [cmd], "allow"), "ask")

@@ -74,6 +74,30 @@ def blocked(api, project, mode, *, ask=False):
     raise AssertionError("Нет решения после отзыва")
 
 
+def check_registry(api, project, state):
+    # Только запрос решения. Ни одна из проверяемых команд не выполняется.
+    path = state / "workspace-trust.json"
+    original = path.read_bytes()
+    session = api("/api/session", {"agent": "build", "location": {"directory": str(project)}})["data"]["id"]
+    route = f"/api/session/{session}/permission"
+    cases = [
+        ("edit", [str(path)], "deny"), ("edit", ["sample.txt", path.name], "deny"),
+        ("write", [path.name.upper()], "deny"), ("apply_patch", [path.name], "deny"),
+        ("shell", ["echo fixture > workspace-trust.json"], "deny"),
+    ]
+    for verb in ("add", "update", "remove"):
+        cases.append(("shell", [f"toolchainctl workspace-trust {verb} fixture"], "ask"))
+    for action, resources, expected in cases:
+        row = api(route, {"agent": "build", "action": action, "resources": resources, "save": []})["data"]
+        if row["effect"] != expected:
+            raise AssertionError(("Нет ограничения для реестра", action, row["effect"]))
+        if expected == "ask":
+            api(f"{route}/{row['id']}/reply", {"decision": "reject"})
+    if api(route)["data"] or path.read_bytes() != original:
+        raise AssertionError("Проверка оставила вопрос или изменила запись доверия")
+    print(json.dumps({"registry_decisions": len(cases), "registry_unchanged": True}), flush=True)
+
+
 def exercise_status(binary, plugin, provider, ready):
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp).resolve()
@@ -89,6 +113,7 @@ def exercise_status(binary, plugin, provider, ready):
         config.parent.mkdir(parents=True)
         settings = json.loads(LEGACY.read_bytes())
         settings["permission"]["git_status"] = "allow"
+        settings["permission"]["bash"]["toolchainctl workspace-trust *"] = "allow"
         config.write_text(json.dumps({**settings, "provider": provider}), encoding="utf-8")
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
             "plugins": [{"package": str(package), "options": {"root": str(project), "agent": "build"}}],
@@ -99,6 +124,7 @@ def exercise_status(binary, plugin, provider, ready):
             with private_server(binary, project, env) as api:
                 ready(api)
                 wait_for_agent(api, project, "legacy")
+                check_registry(api, project, state)
                 for mode in ("short", "branch"):
                     (project / "sample.txt").write_text("sample\n")
                     CALLS[2] = ("git_status", {"mode": mode})
