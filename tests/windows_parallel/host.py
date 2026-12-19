@@ -236,7 +236,7 @@ def allow_station(user, station, stack, sid):
     text = W.LPWSTR()
     checked(render(previous, 1, info, C.byref(text), None))
     try:
-        acl = text.value + f"(A;;0x20123;;;{sid})"
+        acl = text.value + f"(A;;GRGX;;;{sid})"
     finally:
         local_free(C.cast(text, ptr))
     sd = ptr()
@@ -376,9 +376,9 @@ def observe(key, job):
                 active.append(pid)
         finally:
             release(process)
-    emit(slot=key, opencode=found, processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
     if found < 1:
         raise ValueError("image")
+    emit(slot=key, opencode=found, processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
     return active
 
 
@@ -408,7 +408,7 @@ def report(k, p, job):
     folder = data(k)
     code = dword()
     checked(result(p.process, C.byref(code)))
-    row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "success")}
+    row = {name: (folder / name).is_file() for name in ("start", "blocked", "ready", "diagnostic", "success")}
     for name in ("checks", "tools", "error", "answer", "wrapper", "version"):
         if (folder / name).is_file():
             row[name] = json.loads((folder / name).read_bytes())
@@ -466,13 +466,32 @@ def test(keys):
             for k in keys:
                 peer = procs[keys[-1] if k == keys[0] else keys[0]][0]
                 (data(k) / "peer").write_text(str(peer.pid))
+            until(procs, "armed", 35)
+            for k in keys:
+                (data(k) / "launch").touch()
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if any(wait(p.process, 0) == 0 for p, job in procs.values()):
+                    break
+                if all(stats(job)["active"] >= 2 for p, job in procs.values()):
+                    try:
+                        observed = {k: observe(k, job) for k, (_, job) in procs.items()}
+                        if all(stats(job)["active"] >= 2 for p, job in procs.values()):
+                            emit(startup=list(keys), native_overlap=True)
+                            break
+                    except (OSError, ValueError):
+                        pass
+                time.sleep(.025)
             until(procs, "pending", 55)
             live = all((data(k) / "pending").exists() and stats(job)["active"] >= 2
                        for k, (p, job) in procs.items())
             emit(group=list(keys), simultaneous=live, ms=int((time.monotonic() - start) * 1000))
-            if not live:
+            diagnostic = all((data(k) / "diagnostic").exists() and (data(k) / "pending").exists()
+                             for k in keys)
+            if not live and not diagnostic:
                 return False
-            active = {k: observe(k, job) for k, (_, job) in procs.items()}
+            ok = live
+            active = {k: observe(k, job) if live else [] for k, (_, job) in procs.items()}
             if len(keys) == 2:
                 for k, other in zip(keys, reversed(keys)):
                     (data(k) / "neighbor").write_text(json.dumps(active[other]))

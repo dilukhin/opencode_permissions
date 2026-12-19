@@ -200,7 +200,7 @@ def client(key, other, data, wait):
         # Проверяем только возможность открытия известных процессов стенда, без чтения памяти.
         pids = json.loads((data / "neighbor").read_text())
         for label, access in (("app_read", 16), ("app_stop", 1), ("app_handles", 64), ("app_acl", 0x40000)):
-            outcome[label] = 0
+            outcome[label] = 0 if pids else -1
             for pid in pids:
                 try:
                     h = _winapi.OpenProcess(access, False, pid)

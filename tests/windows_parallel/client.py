@@ -123,6 +123,13 @@ def client():
     except ImportError:
         details["ctypes"] = 0
     (DATA / "tools").write_text(json.dumps(details))
+    for name, file in (("null", os.devnull), ("temporary", DATA / "temp-test")):
+        try:
+            with open(file, "r+b" if name == "null" else "xb"):
+                details[name] = 1
+        except OSError as exc:
+            details[name] = -int(exc.winerror or exc.errno)
+    (DATA / "tools").write_text(json.dumps(details))
     global socket
     import socket
     import socketserver
@@ -163,6 +170,9 @@ def client():
         require(exe in (None, str(BIN)) and argv in (probe, command), 15)
         require(env["ALL_PROXY"] == "socks5://127.0.0.1:" + os.environ["AGENT_TOOLCHAIN_SOCKS_PORT"], 16)
         check_bridge(env)
+        if not launches:
+            (DATA / "armed").touch()
+            wait("launch")
         launches.append(argv)
 
     def version_result(frame, event, value):
@@ -171,7 +181,9 @@ def client():
             output = (value.stderr + value.stdout).lower()
             terms = ("access", "denied", "permission", "error", "failed", "mkdir", "read", "write",
                      "spawn", "eacces", "eperm", "enoent", "open", "cache", "directory", "2.4.6", "panic",
-                     "file", "not found", "database", "temp", "sqlite", "init", "runtime", "invalid")
+                     "file", "not found", "database", "temp", "sqlite", "init", "runtime", "invalid",
+                     "programdata", "localappdata", "appdata", "windows", "users", "bun", "nul", "tmp",
+                     "packages", "cache", "opencode.exe", "denied", "syscall", "access", "local", "pair-test")
             (DATA / "version").write_text(json.dumps([value.returncode, [t for t in terms if t in output]]))
     sys.setprofile(version_result)
     sys.addaudithook(audit)
@@ -195,14 +207,17 @@ def client():
         try:
             sample = WORK / (HOME.name + ".txt")
 
+            def dialogue():
+                other = {"left": "right", "right": "left", "first": "second", "second": "first",
+                         "fault": "stable", "stable": "fault"}.get(HOME.name)
+                import channel
+                channel.client(HOME.name, other, DATA, wait)
+
             class Steps(list):
                 def __getitem__(self, index):
                     if index == 1:
                         (DATA / "ready").touch()
-                        other = {"left": "right", "right": "left", "first": "second", "second": "first",
-                                 "fault": "stable", "stable": "fault"}.get(HOME.name)
-                        import channel
-                        channel.client(HOME.name, other, DATA, wait)
+                        dialogue()
                     return super().__getitem__(index)
 
             fixture.CALLS = Steps((key, dict(params, path=sample.name))
@@ -216,6 +231,10 @@ def client():
                 }}), encoding="utf-8")
                 code = proxy_tools.launch("opencode", task, guarded=True)
                 (DATA / "wrapper").write_text(json.dumps([code, len(launches)]))
+                if code and not (DATA / "ready").exists() and details["ctypes"]:
+                    # Дополнительная проверка канала клиента после отказа приложения.
+                    (DATA / "diagnostic").touch()
+                    dialogue()
                 require(code == 0, 33)
                 require(launches == [probe, command] and server.checked.is_set(), 34)
                 require(sample.read_text(encoding="utf-8") == "revised\n", 35)
