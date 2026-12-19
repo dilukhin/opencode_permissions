@@ -72,6 +72,8 @@ def main(binary, version):
         if version == "2.4.6":
             from observe_save import exercise, sample
             from branch_trial import exercise_branch
+            from structured_status import exercise_status
+            exercise_status(binary, plugin, provider, ready)
             exercise(binary, project, env, config, provider, ready)
             exercise_branch(binary, plugin, provider, ready, sample)
 
