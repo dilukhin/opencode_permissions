@@ -118,6 +118,8 @@ def setup(root, account, name, mode):
         for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
                      "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
             (data / item).mkdir(parents=True)
+        if mode == "restricted_server":
+            (data / "server-temp").mkdir()
         if mode == "container":
             base_dir = data / "LOCALAPPDATA/Packages" / packages[k]
             for part in ("AC/Temp", "TempState", "LocalState", "LocalCache", "LocalCache/Local/Temp"):

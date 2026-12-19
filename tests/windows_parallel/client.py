@@ -264,7 +264,15 @@ def client():
                     # Штатный проверочный сервер обёртки. Запуск из Python отделяет
                     # создание сервера от внутреннего запуска процесса самим OpenCode.
                     from setup_inventory import guarded_opencode_target
-                    from setup_project_preview import server as private_session
+                    from contextlib import nullcontext
+                    from types import SimpleNamespace
+                    import setup_project_preview as preview
+                    # Закрытый каталог заранее выделен координатором с правами SID
+                    # только данного экземпляра. Удаляется вместе со стендом.
+                    storage = DATA / "server-temp"
+                    require(not any(storage.iterdir()), 41)
+                    preview.tempfile = SimpleNamespace(TemporaryDirectory=lambda *, prefix: nullcontext(storage))
+                    private_session = preview.server
                     _, entry = guarded_opencode_target()
                     with proxy_tools.project_probe_environment() as env:
                         version = proxy_tools.run([*entry, "--version"], env=env, timeout=12)
