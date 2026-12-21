@@ -19,7 +19,7 @@ from toolchain_state import canonical_state_dir
 HERE = Path(__file__).resolve().parent
 
 
-def fixture(parent, env):
+def fixture(parent, env, *, plain=False):
     parent.mkdir()
     target = parent / "repo"
     target.mkdir()
@@ -33,9 +33,10 @@ def fixture(parent, env):
             "commit", "-q", "--allow-empty", "-m", name)
         return git(directory, "rev-parse", "HEAD")
 
-    for directory in (parent, target):
+    for directory in ((target,) if plain else (parent, target)):
         git(directory, "init", "-q", "--initial-branch=main")
-    commit(parent, "parent")
+    if not plain:
+        commit(parent, "parent")
     old = commit(target, "previous")
     head = commit(target, "current")
     require(old != head)
@@ -50,6 +51,8 @@ def fixture(parent, env):
         pass
     else:
         raise AssertionError("Доверие родителю перешло на вложенную копию")
+    if plain:
+        _change(state, "remove", str(parent))
     _change(state, "add", str(target), ["git_read"])
     missing = observe(parent)
     # refs отсутствует. Git может успеть напечатать HEAD до ошибки второй ссылки.
@@ -84,6 +87,12 @@ def reader_checks(parent, state, head, old):
                 {**verify, "oid": old + "; echo fixture"}, {**verify, "oid": old[:-1]}):
         blocked(bad)
     blocked(refs, expected={**binding, "parent": "changed"})
+    if binding["parent_git"] is None:
+        (parent / ".git").mkdir()
+        try:
+            blocked(refs)
+        finally:
+            (parent / ".git").rmdir()
     blocked(refs, expected={**binding, "target": {**binding["target"], "git": "changed"}})
     config = target / ".git/config"
     original = config.read_bytes()
@@ -130,6 +139,8 @@ def reader_checks(parent, state, head, old):
                                  "GIT_CONFIG_COUNT": "1", "GIT_TRACE2_EVENT": "0"}):
         require(read(parent, binding, refs) == [head, old])
         require(read(parent, binding, verify) == [old])
+        require(read(parent, binding, {"mode": "verify", "oid": "a" * 40})
+                == {"status": "unconfirmed", "git_exit": 1})
     # Отзыв после запуска. Результат успешного чтения остаётся у исполнителя.
     real_run = subprocess.run
 
@@ -159,6 +170,14 @@ def package_trial(package, plugin, parent, binding):
     anchor = '          const active = e.source && call?.tool === "git_status"'
     require(code.count(before) == code.count(anchor) == 1)
     code = code.replace(before, 'e.tool === "git_revision" || ' + before)
+    # У каталога без Git нет собственного проекта Git. Привязка только
+    # к точной папке сеанса и выбранной дочерней копии. Никаких льгот на файлы.
+    project = "path.relative(root, ctx.location.project.directory)"
+    files = '      if (e.action !== "edit" && e.action !== "grep") return'
+    require(code.count(project) == code.count(files) == 1)
+    code = 'import spec from "./binding.js"\n' + code.replace(
+        project, f'(spec.binding.parent_git !== null && {project})').replace(
+        files, '      if (spec.binding.parent_git === null) return\n' + files)
     code = code.replace(anchor, """          if (e.source && call?.tool === "git_revision" && !e.metadata?.reason &&
               only && only === resource(call.input)) return
 """ + anchor)
@@ -177,13 +196,15 @@ def package_trial(package, plugin, parent, binding):
     (package / "binding.js").write_text("export default " + json.dumps(spec) + "\n", encoding="utf-8")
 
 
-def exercise_revisions(binary, plugin, provider, ready):
+def exercise_revisions(binary, plugin, provider, ready, *, plain=False):
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp).resolve()
         parent, package = base / "parent", base / "package"
         env = isolated_env(base / "home")
         with patch.dict(os.environ, {k: env[k] for k in ("LOCALAPPDATA", "XDG_STATE_HOME")}):
-            state, head, old = fixture(parent, env)
+            state, head, old = fixture(parent, env, plain=plain)
+            if plain:
+                (parent / "outside.txt").write_text("sample\n", encoding="utf-8")
             binding = reader_checks(parent, state, head, old)
             package_trial(package, plugin, parent, binding)
         shutil.copyfile(HERE / "revision_policy.mjs", package / "revision_policy.mjs")
@@ -192,7 +213,7 @@ def exercise_revisions(binary, plugin, provider, ready):
         config.parent.mkdir(parents=True)
         pair = commands(old)
         requests = [{"mode": "verify", "oid": old}, {"mode": "refs"}]
-        unknown = "0" * 40
+        unknown = "a" * 40
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
             "plugins": [{"package": str(package), "options": {"root": str(parent), "agent": "build"}}],
             "policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
@@ -230,12 +251,15 @@ def exercise_revisions(binary, plugin, provider, ready):
                     for _ in range(2):
                         check(requests[0], [old])
                         check(requests[1], [head, old])
-                    check({"mode": "verify", "oid": unknown})
-                    print(json.dumps({"direct_shell_asks": 2, "verified_revision_results": 4,
+                    check({"mode": "verify", "oid": unknown},
+                          ["Коммит не подтверждён локально (код Git 1). Причина не установлена."])
+                    print(json.dumps({"parent_git": not plain, "unconfirmed": 1,
+                                      "direct_shell_asks": 2, "verified_revision_results": 4,
                                       "revision_asks": 0, "ui_prompts": None}), flush=True)
                     _change(state, "remove", str(parent / "repo"))
                     for request in requests:
                         check(request)
+                    check({"mode": "verify", "oid": unknown})
                     _change(state, "add", str(parent / "repo"), ["git_read"])
                 else:
                     for command, request in zip(pair, requests):

@@ -19,7 +19,7 @@ function verified() {
 }
 
 async function install(ctx, root) {
-  if (root !== spec.root) throw Error(refused)
+  if (root !== spec.root || ctx.location.directory !== root) throw Error(refused)
   verified()
   const env = {}
   for (const key of ["SYSTEMROOT", "WINDIR", "HOME", "USERPROFILE", "XDG_STATE_HOME",
@@ -37,7 +37,8 @@ async function install(ctx, root) {
       async execute(input, call) {
         const request = structuredClone(input)
         const command = resource(request)
-        if (!command || call.agent !== "build" || call.codemode || call.automation || call.signal.aborted)
+        if (!command || ctx.location.directory !== root || call.agent !== "build" ||
+            call.codemode || call.automation || call.signal.aborted)
           throw Error(refused)
         const base = {agent: call.agent, sessionID: call.sessionID, save: [],
           source: {type: "tool", messageID: call.messageID, id: call.id}}
@@ -45,7 +46,7 @@ async function install(ctx, root) {
         await ctx.permission.assert({...base, action: "shell", resources: [command]})
         try {
           verified()
-          if (call.signal.aborted) throw Error()
+          if (call.signal.aborted || ctx.location.directory !== root) throw Error()
           const child = execute(spec.python, ["-I", "-B", "-S", spec.reader],
             {cwd: root, env, shell: false, windowsHide: true, timeout: 15000,
              signal: call.signal, maxBuffer: 4096, encoding: "utf8"})
@@ -53,7 +54,11 @@ async function install(ctx, root) {
           child.child.stdin.end(JSON.stringify({request, binding: spec.binding}))
           const {stdout, stderr} = await child
           const values = JSON.parse(stdout)
-          if (stderr || call.signal.aborted || !Array.isArray(values) ||
+          if (stderr || call.signal.aborted || ctx.location.directory !== root) throw Error()
+          if (request.mode === "verify" && values?.status === "unconfirmed" &&
+              values.git_exit === 1 && Object.keys(values).length === 2)
+            return {content: "Коммит не подтверждён локально (код Git 1). Причина не установлена."}
+          if (!Array.isArray(values) ||
               !values.every(v => typeof v === "string" && /^[a-f0-9]{40}$/.test(v)) ||
               (request.mode === "refs" ? values.length !== 2 :
                 values.length !== 1 || values[0] !== request.oid)) throw Error()

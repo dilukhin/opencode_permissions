@@ -1,5 +1,6 @@
 // Только оценка решений на временной сборке. Команды и инструмент не исполняются.
 import assert from "node:assert/strict"
+import path from "node:path"
 import profile from "./entry.js"
 import spec from "./binding.js"
 import {resource} from "./revision_resource.js"
@@ -7,17 +8,32 @@ import {resource} from "./revision_resource.js"
 const root = spec.root
 const hooks = {}
 const hook = (key, fn) => { hooks[key] = fn }
-await profile.setup({
+const ctx = {
   app: {version: "2.4.6"}, options: {root, agent: "build"},
   location: {directory: root, project: {directory: root}},
   tool: {hook, transform: fn => fn({get: () => undefined, add: tool => {
     assert.equal(tool.name, "git_revision")
   }})},
   permission: {hook},
-})
+}
+const other = path.join(root, "untrusted")
+await profile.setup({...ctx, location: {directory: other, project: {directory: root}}})
+assert.deepEqual(hooks, {})
+await profile.setup(ctx)
 
 const id = {agent: "build", sessionID: "test", messageID: "m", id: "c"}
 const event = {...id, action: "shell", source: {messageID: "m", id: "c"}}
+if (spec.binding.parent_git === null) {
+  for (const action of ["edit", "grep"]) {
+    const input = {path: "outside.txt", pattern: "sample"}
+    await hooks["execute.before"]({...id, tool: action, input})
+    const row = {...event, action, effect: "ask", metadata: {path: input.path},
+      resources: [action === "edit" ? input.path : input.pattern]}
+    await hooks.evaluate(row)
+    assert.equal(row.effect, "ask")
+    await hooks["execute.after"](id)
+  }
+}
 let count = 0
 async function test(call, resources, before, expected, changes = {}) {
   await hooks["execute.before"]({...id, ...call})

@@ -22,7 +22,7 @@ def arguments(request):
             return ["HEAD", "origin/main"]
         if (set(request) == {"mode", "oid"} and request["mode"] == "verify"
                 and isinstance(request["oid"], str) and OID.fullmatch(request["oid"])):
-            return ["--verify", "--end-of-options", request["oid"] + "^{commit}"]
+            return ["--verify", "--quiet", "--end-of-options", request["oid"] + "^{commit}"]
     raise ValueError("Неизвестный запрос проверки ревизий")
 
 
@@ -49,6 +49,8 @@ def observe(parent):
     target = parent / "repo"
     require(parent.is_absolute() and parent.resolve(strict=True) == parent)
     return {"parent": reader.identity(parent, directory=True),
+            "parent_git": reader.identity(parent / ".git", directory=True)
+            if os.path.lexists(parent / ".git") else None,
             "target": reader.binding(target), "metadata": fixture_metadata(target / ".git")}
 
 
@@ -70,13 +72,18 @@ def read(parent, binding, request):
         require(observe(parent) == binding)
         result = subprocess.run(argv, cwd=private, shell=False, env=env, stdin=subprocess.DEVNULL,
                                 timeout=10, capture_output=True)
-        require(result.returncode == 0 and len(result.stdout) <= 84 and len(result.stderr) <= 65536)
+        require(len(result.stdout) <= 84 and len(result.stderr) <= 65536)
         events = [json.loads(line) for line in result.stderr.splitlines()]
         names = [e["event"] for e in events]
         require(names.count("start") == 1 and
                 not set(names) & {"child_start", "child_exit", "exec", "error", "alias"} and
                 [e["name"] for e in events if e["event"] == "cmd_name"] == ["rev-parse"] and
-                [e["code"] for e in events if e["event"] == "exit"] == [0])
+                [e["code"] for e in events if e["event"] == "exit"] == [result.returncode])
+        if request["mode"] == "verify" and result.returncode == 1 and not result.stdout:
+            # --quiet: не удалось подтвердить коммит. Не утверждаем, что объекта нет.
+            require(observe(parent) == binding)
+            return {"status": "unconfirmed", "git_exit": 1}
+        require(result.returncode == 0)
         values = result.stdout.decode("ascii").splitlines()
         require(all(OID.fullmatch(x) for x in values))
         require(values == [request["oid"]] if request["mode"] == "verify" else len(values) == 2)
