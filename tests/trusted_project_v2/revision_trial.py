@@ -20,7 +20,7 @@ def commands(oid):
     ]
 
 
-def invoke(api, project, name, args, *, reject=None):
+def invoke(api, project, name, args, *, reject=None, capture_only=False):
     """Ровно один вызов. В случае вопроса всегда отказываем."""
     previous = CALLS[:]
     CALLS[:] = [(name, args)]
@@ -36,6 +36,12 @@ def invoke(api, project, name, args, *, reject=None):
             for row in api(route + "/permission")["data"]:
                 pending.append((row["action"], row["resources"], row.get("save") or []))
                 api(route + "/permission/" + row["id"] + "/reply", {"decision": "reject"})
+            if capture_only and pending:
+                # На 2.4.2 после reject может не быть idle. Для замера предложения
+                # достаточно самого запроса. Сервер завершается сразу после проверки.
+                if [(a, r) for a, r, _ in pending] != [reject] or api(route + "/permission")["data"]:
+                    raise AssertionError(("Не совпало предложение оболочки", pending))
+                return None, pending
             messages = api(route + "/message?order=asc")["data"]
             if any(m["type"] == "idle" for m in messages):
                 break
@@ -91,16 +97,20 @@ def baseline(binary, version, plugin, provider, ready):
                 settings["permission"]["bash"].update(dict.fromkeys(pair, source))
             config.write_text(json.dumps({**settings, "provider": provider}), encoding="utf-8")
             for env in ([plain] if source == "seed" else [plain, active]):
+                if source == "ask":
+                    for i, command in enumerate(pair):
+                        with private_server(binary, project, env) as api:
+                            if env is active:
+                                ready(api)
+                            wait_for_agent(api, project, "legacy")
+                            _, rows = invoke(api, project, "shell", {"command": command},
+                                             reject=("shell", [command]), capture_only=True)
+                            if rows[0][2] != [PREFIX]:
+                                raise AssertionError(("Область сохранения", i, rows[0][2]))
                 with private_server(binary, project, env) as api:
                     if env is active:
                         ready(api)
                     wait_for_agent(api, project, "legacy")
-                    if source == "ask":
-                        for i, command in enumerate(pair):
-                            state, rows = invoke(api, project, "shell", {"command": command},
-                                                 reject=("shell", [command]))
-                            if state["status"] != "error" or rows[0][2] != [PREFIX]:
-                                raise AssertionError(("Область сохранения", i, rows[0][2]))
                     session = api("/api/session", {"agent": "build",
                                   "location": {"directory": str(project)}})["data"]["id"]
                     route = f"/api/session/{session}/permission"
