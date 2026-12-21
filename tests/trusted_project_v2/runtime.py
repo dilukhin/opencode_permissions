@@ -69,6 +69,9 @@ def main(binary, version):
                 check(api, project, stage)
                 run_task(api, project, "candidate")
 
+        from revision_trial import baseline as revision_baseline
+        revision_baseline(binary, version, plugin, provider, ready)
+
         if version == "2.4.6":
             from observe_save import exercise, sample
             from branch_trial import exercise_branch
