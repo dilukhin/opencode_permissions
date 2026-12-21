@@ -87,8 +87,17 @@ def baseline(binary, version, plugin, provider, ready):
         (project / "repo").mkdir()
         config = Path(plain["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
         config.parent.mkdir(parents=True)
+        # Реальный пакет установки закреплён отдельно от профиля в этом репозитории.
+        downstream = Path(__file__).resolve().parents[2] / "downstream"
+        sys.path.insert(0, str(downstream))
+        try:
+            from project_profile_launch import configured_env
+        finally:
+            sys.path.pop(0)
+        shipped = configured_env(plain, project, downstream / "templates/trusted-project-v2", version)
         active = dict(plain, OPENCODE_CONFIG_CONTENT=json.dumps({"plugins": [
             {"package": str(plugin), "options": {"root": str(project), "agent": "build"}}]}))
+        profiles = [("none", plain), ("shipped", shipped), ("source", active)]
         pair = commands("a" * 40)
         # Сохранённое согласие создаём только после всех вызовов оболочки, через API решения.
         for source in ("ask", "allow", "deny", "seed", "saved"):
@@ -96,11 +105,11 @@ def baseline(binary, version, plugin, provider, ready):
             if source in ("allow", "deny"):
                 settings["permission"]["bash"].update(dict.fromkeys(pair, source))
             config.write_text(json.dumps({**settings, "provider": provider}), encoding="utf-8")
-            for env in ([plain] if source == "seed" else [plain, active]):
+            for label, env in profiles[:1] if source == "seed" else profiles:
                 if source == "ask":
                     for i, command in enumerate(pair):
                         with private_server(binary, project, env) as api:
-                            if env is active:
+                            if env is not plain:
                                 ready(api)
                             wait_for_agent(api, project, "legacy")
                             _, rows = invoke(api, project, "shell", {"command": command},
@@ -108,17 +117,17 @@ def baseline(binary, version, plugin, provider, ready):
                             if rows[0][2] != [PREFIX]:
                                 raise AssertionError(("Область сохранения", i, rows[0][2]))
                 with private_server(binary, project, env) as api:
-                    if env is active:
+                    if env is not plain:
                         ready(api)
                     wait_for_agent(api, project, "legacy")
                     session = api("/api/session", {"agent": "build",
                                   "location": {"directory": str(project)}})["data"]["id"]
                     route = f"/api/session/{session}/permission"
-                    expected = ("deny" if source == "deny" else "ask"
-                                if env is active or source in ("ask", "seed") else "allow")
+                    expected = {"deny": "deny", "ask": "ask", "seed": "ask"}.get(
+                        source, "allow" if env is plain else "ask")
                     for command in pair[:1] if source == "seed" else pair:
                         decision(api, route, command, expected, save=source == "seed")
-                    print(json.dumps({"revision_source": source, "profile": env is active,
+                    print(json.dumps({"revision_source": source, "profile": label,
                                       "version": version, "effect": expected,
                                       "shell_rejections": 2 if source == "ask" else 0,
                                       "ui_prompts": None}), flush=True)
