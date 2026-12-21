@@ -101,11 +101,36 @@ def reader_checks(parent, state, head, old):
     _change(state, "update", str(target), ["test"])
     blocked(refs)
     _change(state, "update", str(target), ["git_read"])
+    # Даже полная копия тех же файлов по тому же пути не наследует доверие.
+    original_dir = parent / "saved"
+    target.rename(original_dir)
+    try:
+        shutil.copytree(original_dir, target)
+        blocked(refs)
+    finally:
+        if target.exists():
+            target.rename(parent / "untrusted")
+        original_dir.rename(target)
+
+    observed = 0
+
+    def revoke_before_launch(directory):
+        nonlocal observed
+        observed += 1
+        baseline = observe(directory)
+        _change(state, "remove", str(target))
+        return baseline
+
+    # Одна проверка пройдена. Между ней и запуском владелец отзывает доверие.
+    with patch("revision_reader.observe", side_effect=revoke_before_launch):
+        blocked(verify)
+    require(observed == 2)
+    _change(state, "add", str(target), ["git_read"])
     with patch.dict(os.environ, {"GIT_DIR": str(parent / ".git"), "PATH": str(parent),
                                  "GIT_CONFIG_COUNT": "1", "GIT_TRACE2_EVENT": "0"}):
         require(read(parent, binding, refs) == [head, old])
         require(read(parent, binding, verify) == [old])
-    # Отзыв после первого наблюдения и после запуска. Во втором случае ответ не выдаём.
+    # Отзыв после запуска. Результат успешного чтения остаётся у исполнителя.
     real_run = subprocess.run
 
     def revoke(*args, **kwargs):
@@ -161,6 +186,8 @@ def exercise_revisions(binary, plugin, provider, ready):
             state, head, old = fixture(parent, env)
             binding = reader_checks(parent, state, head, old)
             package_trial(package, plugin, parent, binding)
+        shutil.copyfile(HERE / "revision_policy.mjs", package / "revision_policy.mjs")
+        subprocess.run(["node", "revision_policy.mjs"], cwd=package, env=env, check=True, timeout=30)
         config = Path(env["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
         config.parent.mkdir(parents=True)
         pair = commands(old)
@@ -197,10 +224,15 @@ def exercise_revisions(binary, plugin, provider, ready):
                                   "location": {"directory": str(parent)}})["data"]["id"]
                     for cmd in pair:
                         decision(api, f"/api/session/{session}/permission", cmd, "ask")
+                        failed, rows = invoke(api, parent, "shell", {"command": cmd},
+                                              reject=("shell", [cmd]))
+                        require(failed["status"] == "error" and not rows[0][2])
                     for _ in range(2):
                         check(requests[0], [old])
                         check(requests[1], [head, old])
                     check({"mode": "verify", "oid": unknown})
+                    print(json.dumps({"direct_shell_asks": 2, "verified_revision_results": 4,
+                                      "revision_asks": 0, "ui_prompts": None}), flush=True)
                     _change(state, "remove", str(parent / "repo"))
                     for request in requests:
                         check(request)
