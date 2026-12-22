@@ -14,7 +14,7 @@ childProcess.execFile[promisify.custom] = () => {
 syncBuiltinESMExports()
 const {default: profile} = await import("./entry.js")
 import spec from "./binding.js"
-import {resource} from "./revision_resource.js"
+import {resource, exactRequest} from "./revision_resource.js"
 
 const root = spec.root
 const hooks = {}
@@ -90,9 +90,14 @@ async function exercise(input, tool, shell, rejectAt) {
       if (questions.length === rejectAt) throw denied
     }
   }
-  await hooks["execute.before"]({...id, tool: "git_revision", input})
+  const event = spec.route
+    ? {...id, tool: "shell", info: {name: "shell"}, input: {command: resource(input)}}
+    : {...id, tool: "git_revision", input}
+  await hooks["execute.before"](event)
+  assert.equal(event.tool, "git_revision")
+  assert.deepEqual(event.input, input)
   try {
-    await hooks.tool.execute(input, {...id, signal: new AbortController().signal})
+    await hooks.tool.execute(event.input, {...id, signal: new AbortController().signal})
     assert.fail("Неожиданный запуск")
   } catch (error) {
     if (!launches) assert.equal(error, denied)
@@ -113,7 +118,18 @@ for (const input of [{mode: "verify", oid: "a".repeat(40)}, {mode: "refs"}]) {
   const cmd = resource(input)
   assert.ok(cmd)
   const call = {tool: "git_revision", input}
-  for (const effect of ["deny", "ask", "allow"]) await test(call, [cmd], effect, effect)
+  // Без активной проверки внутри исполнителя совпадение строки недостаточно.
+  for (const effect of ["deny", "ask", "allow"])
+    await test(call, [cmd], effect, effect === "allow" ? "ask" : effect)
+  assert.deepEqual(exactRequest({command: cmd}), input)
+  for (const extra of [{background: false}, {workdir: "."}, {description: ""}, {args: []}])
+    assert.equal(exactRequest({command: cmd, ...extra}), undefined)
+  for (const change of [{info: undefined}, {codemode: true}, {automation: true}, {agent: "plan"}]) {
+    const event = {...id, tool: "shell", info: {name: "shell"}, input: {command: cmd}, ...change}
+    await hooks["execute.before"](event)
+    assert.equal(event.tool, "shell")
+    await hooks["execute.after"](id)
+  }
   for (const bad of [{...input, workdir: ".."}, {...input, background: true},
                      {...input, args: []}, {...input, mode: "other"}, {mode: "verify", oid: "HEAD"}]) {
     assert.equal(resource(bad), undefined)
@@ -125,17 +141,21 @@ for (const input of [{mode: "verify", oid: "a".repeat(40)}, {mode: "refs"}]) {
     await test({...call, ...extra}, [cmd], "allow", "ask")
   await test(call, [cmd, "echo fixture"], "allow", "ask")
   await test(call, [cmd + " --short"], "allow", "ask")
-  await test(call, [cmd.replace("repo", "other")], "allow", "ask")
+  await test(call, [cmd.replace(spec.binding.repository, "other")], "allow", "ask")
   for (const text of [cmd, cmd + " > file", cmd + " && echo fixture",
-                      cmd + " $(echo fixture)", cmd.replace("repo", "../other"),
+                      cmd + " $(echo fixture)", cmd.replace(spec.binding.repository, "../other"),
                       "git --no-optional-locks reset --hard"]) {
-    const direct = {tool: "shell", input: {command: text}}
+    if (text !== cmd) assert.equal(exactRequest({command: text}), undefined)
+    const direct = {tool: "shell", info: {name: "shell"}, input: {command: text}}
     await test(direct, [text], "allow", "ask")
     await test(direct, [text], "deny", "deny")
   }
+  for (const text of [cmd + "\n", cmd + " ", " " + cmd, cmd + " --short",
+                      cmd.replace(spec.binding.repository, "other"), cmd + " | echo fixture"])
+    assert.equal(exactRequest({command: text}), undefined)
   const stale = {...event, resources: [cmd], effect: "allow"}
   await hooks.evaluate(stale)
   assert.equal(stale.effect, "ask")
 }
 console.log(JSON.stringify({revision_checks: count, expired: 2, decision_pairs: matrix.length,
-  status_extra_asks: 0, direct_revision_extra_asks: 2, execution: false}))
+  status_extra_asks: 0, raw_shell_extra_asks: 2, routed: spec.route, execution: false}))

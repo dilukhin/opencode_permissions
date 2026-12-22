@@ -5,7 +5,7 @@ import fs from "node:fs"
 import { promisify } from "node:util"
 import { guardTrust, key, protectedName, writeActions } from "./profile.js"
 import spec from "./binding.js"
-import { resource } from "./revision_resource.js"
+import { exactRequest, resource } from "./revision_resource.js"
 
 const execute = promisify(execFile)
 const refused = "Проверка ревизий недоступна. Не повторяйте через оболочку."
@@ -19,7 +19,7 @@ function verified() {
   }
 }
 
-async function install(ctx, root) {
+async function install(ctx, root, calls) {
   if (root !== spec.root || ctx.location.directory !== root) throw Error(refused)
   verified()
   const env = {}
@@ -41,13 +41,24 @@ async function install(ctx, root) {
         if (!command || ctx.location.directory !== root || call.agent !== "build" ||
             call.codemode || call.automation || call.signal.aborted)
           throw Error(refused)
+        const active = calls.get(key(call.sessionID, call.messageID, call.id))
+        if (active?.tool !== "git_revision" || active.used || resource(active.input) !== command)
+          throw Error(refused)
+        active.used = true
+        const prefix = active.routed ? "git_revision\n" : ""
         const base = {agent: call.agent, sessionID: call.sessionID, save: [],
           source: {type: "tool", messageID: call.messageID, id: call.id}}
         await ctx.permission.assert({...base, action: "git_revision", resources: [request.mode]})
-        await ctx.permission.assert({...base, action: "shell", resources: [command]})
+        active.checking = true
+        try {
+          await ctx.permission.assert({...base, action: "shell", resources: [command]})
+        } finally {
+          active.checking = false
+        }
         try {
           verified()
-          if (call.signal.aborted || ctx.location.directory !== root) throw Error()
+          if (call.signal.aborted || ctx.location.directory !== root ||
+              calls.get(key(call.sessionID, call.messageID, call.id)) !== active) throw Error()
           const child = execute(spec.python, ["-I", "-B", "-S", spec.reader],
             {cwd: root, env, shell: false, windowsHide: true, timeout: 15000,
              signal: call.signal, maxBuffer: 4096, encoding: "utf8"})
@@ -58,12 +69,12 @@ async function install(ctx, root) {
           if (stderr || call.signal.aborted || ctx.location.directory !== root) throw Error()
           if (request.mode === "verify" && values?.status === "unconfirmed" &&
               values.git_exit === 1 && Object.keys(values).length === 2)
-            return {content: "Коммит не подтверждён локально (код Git 1). Причина не установлена."}
+            return {content: prefix + "Коммит не подтверждён локально (код Git 1). Причина не установлена."}
           if (!Array.isArray(values) ||
               !values.every(v => typeof v === "string" && /^[a-f0-9]{40}$/.test(v)) ||
               (request.mode === "refs" ? values.length !== 2 :
                 values.length !== 1 || values[0] !== request.oid)) throw Error()
-          return {content: values.join("\n")}
+          return {content: prefix + values.join("\n")}
         } catch {
           throw Error(refused)
         }
@@ -81,14 +92,21 @@ async function setup(ctx) {
       !["linux", "win32"].includes(process.platform) ||
       (spec.binding.parent_git !== null && ctx.location.project.directory !== root))
     throw Error(refused)
-  await install(ctx, root)
   const calls = new Map()
+  await install(ctx, root, calls)
   await ctx.tool.hook("execute.before", e => {
     if (e.agent !== agent || e.codemode || e.automation) return
     if (!["git_revision", "shell", "grep"].includes(e.tool) && !writeActions.has(e.tool)) return
+    const request = spec.route === true && e.tool === "shell" && e.info?.name === "shell" &&
+      ctx.location.directory === root && exactRequest(e.input)
+    if (request) {
+      // Штатный execute.before меняет инструмент до запуска. Отказ не повторяем.
+      e.tool = "git_revision"
+      e.input = request
+    }
     const input = writeActions.has(e.tool) ? {path: e.input?.path, filePath: e.input?.filePath} :
       structuredClone(e.input)
-    calls.set(key(e.sessionID, e.messageID, e.id), {tool: e.tool, input})
+    calls.set(key(e.sessionID, e.messageID, e.id), {tool: e.tool, input, routed: Boolean(request)})
   })
   await ctx.tool.hook("execute.after", e => { calls.delete(key(e.sessionID, e.messageID, e.id)) })
   await ctx.permission.hook("evaluate", e => {
@@ -104,7 +122,7 @@ async function setup(ctx) {
     if (e.action !== "shell") return
     const only = e.resources.length === 1 && e.resources[0]
     if (only && !e.metadata?.reason) {
-      if (call?.tool === "git_revision" && only === resource(call.input)) return
+      if (call?.tool === "git_revision" && call.checking && only === resource(call.input)) return
       // Сохраняем только исходное решение для двух точных команд статуса.
       if (call?.tool === "shell" && only === call.input?.command &&
           Object.keys(call.input).length === 1 &&

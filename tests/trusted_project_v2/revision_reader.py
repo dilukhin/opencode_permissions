@@ -45,7 +45,9 @@ def fixture_metadata(meta):
     return result
 
 
-def live_binding(parent):
+def live_binding(parent, repository):
+    # Имя из привязки стенда, не из запроса инструмента.
+    require(isinstance(repository, str) and re.fullmatch("[a-z]{4,24}", repository))
     require(parent.is_absolute() and parent.resolve(strict=True) == parent)
     parent_git = None
     for folder in (parent, *parent.parents):
@@ -57,21 +59,22 @@ def live_binding(parent):
         parent_git = reader.identity(parent / ".git", directory=True)
         break
     return {"parent": reader.identity(parent, directory=True), "parent_git": parent_git,
-            "target": reader.binding(parent / "repo")}
+            "repository": repository, "target": reader.binding(parent / repository)}
 
 
-def observe(parent):
-    before = live_binding(parent)
-    metadata = fixture_metadata(parent / "repo" / ".git")
+def observe(parent, repository="repo"):
+    before = live_binding(parent, repository)
+    metadata = fixture_metadata(parent / repository / ".git")
     # Обход может занять время. Последнее действие binding — чтение реестра.
-    require(live_binding(parent) == before)
+    require(live_binding(parent, repository) == before)
     return {**before, "metadata": metadata}
 
 
 def read(parent, binding, request):
     args = arguments(request)
-    require(observe(parent) == binding)
-    target = parent / "repo"
+    repository = binding["repository"]
+    require(observe(parent, repository) == binding)
+    target = parent / repository
     git = reader.executable()
     with tempfile.TemporaryDirectory() as temp:
         private = Path(temp).resolve()
@@ -83,7 +86,7 @@ def read(parent, binding, request):
                    GIT_DIR=str(target / ".git"), GIT_WORK_TREE=str(target))
         argv = [str(git), "--no-pager", "--no-optional-locks", "--no-replace-objects",
                 "rev-parse", *args]
-        require(observe(parent) == binding)
+        require(observe(parent, repository) == binding)
         result = subprocess.run(argv, cwd=private, shell=False, env=env, stdin=subprocess.DEVNULL,
                                 timeout=10, capture_output=True)
         require(len(result.stdout) <= 84 and len(result.stderr) <= 65536)
@@ -96,7 +99,7 @@ def read(parent, binding, request):
                 [e["code"] for e in events if e["event"] == "exit"] == [result.returncode])
         if request["mode"] == "verify" and result.returncode == 1 and not result.stdout:
             # --quiet: не удалось подтвердить коммит. Не утверждаем, что объекта нет.
-            require(observe(parent) == binding)
+            require(observe(parent, repository) == binding)
             return {"status": "unconfirmed", "git_exit": 1}
         require(result.returncode == 0)
         output = result.stdout.decode("ascii")
@@ -104,7 +107,7 @@ def read(parent, binding, request):
         values = output.splitlines()
         require(all(OID.fullmatch(x) for x in values))
         require(values == [request["oid"]] if request["mode"] == "verify" else len(values) == 2)
-        require(observe(parent) == binding)
+        require(observe(parent, repository) == binding)
         return values
 
 
