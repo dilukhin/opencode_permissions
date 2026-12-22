@@ -66,6 +66,54 @@ def fixture(parent, env, *, plain=False):
     return state, head, old
 
 
+def scan_checks(parent, state, binding, head, old):
+    from revision_reader import fixture_metadata
+    target = parent / "repo"
+    refs = {"mode": "refs"}
+    verify = {"mode": "verify", "oid": old}
+
+    def response(code, output, reverse=False):
+        events = [{"event": "start"}, {"event": "cmd_name", "name": "rev-parse"},
+                  {"event": "exit", "code": code}]
+        if reverse:
+            events.reverse()
+        return subprocess.CompletedProcess([], code, output, "\n".join(map(json.dumps, events)).encode())
+
+    good = response(0, f"{head}\n{old}\n".encode())
+    for request, reply in ((refs, good), (verify, response(0, (old + "\n").encode())),
+                           (verify, response(1, b""))):
+        for when in (2, 3):
+            scans = 0
+
+            def revoke(meta):
+                nonlocal scans
+                scans += 1
+                if scans == when:
+                    require(_change(state, "remove", str(target)))
+                return fixture_metadata(meta)
+
+            with patch("revision_reader.fixture_metadata", side_effect=revoke), \
+                    patch.object(subprocess, "run", return_value=reply) as launch:
+                try:
+                    read(parent, binding, request)
+                except ValueError:
+                    require(scans == when and launch.call_count == when - 2)
+                else:
+                    raise AssertionError("Результат выдан после отзыва при обходе")
+            require(_change(state, "add", str(target), ["git_read"]))
+            require(observe(parent) == binding)
+
+    for request, reply in ((refs, response(0, f"{head}\v{old}\n".encode())),
+                           (verify, response(1, b"", reverse=True))):
+        with patch.object(subprocess, "run", return_value=reply) as launch:
+            try:
+                read(parent, binding, request)
+            except ValueError:
+                require(launch.call_count == 1)
+            else:
+                raise AssertionError("Принят повреждённый ответ Git")
+
+
 def reader_checks(parent, state, head, old):
     binding = observe(parent)
     target = parent / "repo"
@@ -93,6 +141,24 @@ def reader_checks(parent, state, head, old):
             blocked(refs)
         finally:
             (parent / ".git").rmdir()
+        ancestor = parent.parent / ".git"
+        for directory in (True, False):
+            if directory:
+                ancestor.mkdir()
+            else:
+                ancestor.touch(exist_ok=False)
+            try:
+                blocked(refs)
+            finally:
+                ancestor.rmdir() if directory else ancestor.unlink()
+    scan_checks(parent, state, binding, head, old)
+    # Подменяем байты по тому же пути, подставной файл никогда не запускаем.
+    candidate = parent.parent / "test-git"
+    candidate.write_bytes(b"fixture-a")
+    with patch.object(reader, "executable", return_value=candidate):
+        recorded = observe(parent)
+        candidate.write_bytes(b"fixture-b")
+        blocked(refs, expected=recorded)
     blocked(refs, expected={**binding, "target": {**binding["target"], "git": "changed"}})
     config = target / ".git/config"
     original = config.read_bytes()
@@ -164,25 +230,10 @@ def reader_checks(parent, state, head, old):
 
 def package_trial(package, plugin, parent, binding):
     package.mkdir()
-    # Меняем только одноразовую копию модуля, не профиль установки.
+    # Общие защитные функции экспортируются только из одноразовой копии.
     code = (plugin / "profile.js").read_text(encoding="utf-8")
-    before = 'e.tool === "git_status" || writeActions.has(e.tool)'
-    anchor = '          const active = e.source && call?.tool === "git_status"'
-    require(code.count(before) == code.count(anchor) == 1)
-    code = code.replace(before, 'e.tool === "git_revision" || ' + before)
-    # У каталога без Git нет собственного проекта Git. Привязка только
-    # к точной папке сеанса и выбранной дочерней копии. Никаких льгот на файлы.
-    project = "path.relative(root, ctx.location.project.directory)"
-    files = '      if (e.action !== "edit" && e.action !== "grep") return'
-    require(code.count(project) == code.count(files) == 1)
-    code = 'import spec from "./binding.js"\n' + code.replace(
-        project, f'(spec.binding.parent_git !== null && {project})').replace(
-        files, '      if (spec.binding.parent_git === null) return\n' + files)
-    code = code.replace(anchor, """          if (e.source && call?.tool === "git_revision" && !e.metadata?.reason &&
-              only && only === resource(call.input)) return
-""" + anchor)
-    (package / "profile.js").write_text('import {resource} from "./revision_resource.js"\n' + code,
-                                        encoding="utf-8")
+    (package / "profile.js").write_text(
+        code + "\nexport {guardTrust, key, protectedName, writeActions}\n", encoding="utf-8")
     shutil.copyfile(HERE / "revision_entry.js", package / "entry.js")
     shutil.copyfile(HERE / "revision_resource.js", package / "revision_resource.js")
     manifest = json.loads((plugin / "package.json").read_bytes())
@@ -190,7 +241,9 @@ def package_trial(package, plugin, parent, binding):
     (package / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
     python = Path(sys.executable).resolve(strict=True)
     source = HERE / "revision_reader.py"
-    spec = {"root": str(parent), "python": str(python), "reader": str(source), "binding": binding,
+    dependency = Path(reader.__file__).resolve(strict=True)
+    spec = {"dependency": str(dependency), "dependencyDigest": hashlib.sha256(dependency.read_bytes()).hexdigest(),
+            "root": str(parent), "python": str(python), "reader": str(source), "binding": binding,
             "pythonDigest": hashlib.sha256(python.read_bytes()).hexdigest(),
             "digest": hashlib.sha256(source.read_bytes()).hexdigest()}
     (package / "binding.js").write_text("export default " + json.dumps(spec) + "\n", encoding="utf-8")
@@ -203,8 +256,8 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False):
         env = isolated_env(base / "home")
         with patch.dict(os.environ, {k: env[k] for k in ("LOCALAPPDATA", "XDG_STATE_HOME")}):
             state, head, old = fixture(parent, env, plain=plain)
-            if plain:
-                (parent / "outside.txt").write_text("sample\n", encoding="utf-8")
+
+            (parent / "sample.txt").write_text("sample\n", encoding="utf-8")
             binding = reader_checks(parent, state, head, old)
             package_trial(package, plugin, parent, binding)
         shutil.copyfile(HERE / "revision_policy.mjs", package / "revision_policy.mjs")
@@ -231,8 +284,8 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False):
                 output = "".join(p.get("text", "") for p in result["content"])
                 require(output.strip().splitlines() == values)
 
-        for tool, shell in [("allow", "allow"), ("ask", "allow"), ("allow", "ask"),
-                            ("deny", "allow"), ("allow", "deny")]:
+        from itertools import product
+        for tool, shell in product(("allow", "ask", "deny"), repeat=2):
             settings = json.loads(LEGACY.read_bytes())
             settings["permission"]["git_revision"] = dict.fromkeys(("refs", "verify"), tool)
             settings["permission"]["bash"].update(dict.fromkeys(pair + commands(unknown), shell))
@@ -266,8 +319,14 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False):
                         reject = None
                         if tool == "ask":
                             reject = ("git_revision", [request["mode"]])
-                        elif shell == "ask":
+                        elif tool == "allow" and shell == "ask":
                             reject = ("shell", [command])
                         check(request, reject=reject)
+                        if tool == "ask" and shell in ("ask", "deny"):
+                            # Продолжение только после точного вопроса инструмента.
+                            # Второй вопрос отклоняем, до Git дело не доходит.
+                            failed, _ = invoke(api, parent, "git_revision", request, once=reject,
+                                               reject=("shell", [command]) if shell == "ask" else None)
+                            require(failed["status"] == "error")
                 print(json.dumps({"revision_modes": 2, "tool": tool, "shell": shell,
                                   "ui_prompts": None, "deployment_authorized": False}), flush=True)

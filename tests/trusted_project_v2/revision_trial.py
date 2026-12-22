@@ -20,8 +20,8 @@ def commands(oid):
     ]
 
 
-def invoke(api, project, name, args, *, reject=None, capture_only=False):
-    """Ровно один вызов. В случае вопроса всегда отказываем."""
+def invoke(api, project, name, args, *, reject=None, capture_only=False, once=None):
+    """Ровно один вызов. Разовое согласие допускается только для проверки второго отказа."""
     previous = CALLS[:]
     CALLS[:] = [(name, args)]
     try:
@@ -35,7 +35,11 @@ def invoke(api, project, name, args, *, reject=None, capture_only=False):
         while time.monotonic() < deadline:
             for row in api(route + "/permission")["data"]:
                 pending.append((row["action"], row["resources"], row.get("save") or []))
-                api(route + "/permission/" + row["id"] + "/reply", {"decision": "reject"})
+                approve = (once is not None and name == "git_revision" and len(pending) == 1
+                           and once == ("git_revision", [args["mode"]]) == pending[0][:2]
+                           and not pending[0][2])
+                api(route + "/permission/" + row["id"] + "/reply",
+                    {"decision": "once" if approve else "reject"})
             if capture_only and pending:
                 # На 2.4.2 после reject может не быть idle. Для замера предложения
                 # достаточно самого запроса. Сервер завершается сразу после проверки.
@@ -52,7 +56,7 @@ def invoke(api, project, name, args, *, reject=None, capture_only=False):
                  for p in m["content"] if p["type"] == "tool"]
         if len(tools) != 1 or tools[0]["name"] != name:
             raise AssertionError(("Не подтверждён одиночный вызов", name, len(tools)))
-        if ([(a, r) for a, r, _ in pending] != ([] if reject is None else [reject])):
+        if ([(a, r) for a, r, _ in pending] != [x for x in (once, reject) if x is not None]):
             raise AssertionError(("Не совпали ресурсы запроса", name, pending))
         return tools[0]["state"], pending
     finally:

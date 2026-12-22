@@ -45,13 +45,27 @@ def fixture_metadata(meta):
     return result
 
 
-def observe(parent):
-    target = parent / "repo"
+def live_binding(parent):
     require(parent.is_absolute() and parent.resolve(strict=True) == parent)
-    return {"parent": reader.identity(parent, directory=True),
-            "parent_git": reader.identity(parent / ".git", directory=True)
-            if os.path.lexists(parent / ".git") else None,
-            "target": reader.binding(target), "metadata": fixture_metadata(target / ".git")}
+    parent_git = None
+    for folder in (parent, *parent.parents):
+        try:
+            (folder / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        require(folder == parent)
+        parent_git = reader.identity(parent / ".git", directory=True)
+        break
+    return {"parent": reader.identity(parent, directory=True), "parent_git": parent_git,
+            "target": reader.binding(parent / "repo")}
+
+
+def observe(parent):
+    before = live_binding(parent)
+    metadata = fixture_metadata(parent / "repo" / ".git")
+    # Обход может занять время. Последнее действие binding — чтение реестра.
+    require(live_binding(parent) == before)
+    return {**before, "metadata": metadata}
 
 
 def read(parent, binding, request):
@@ -75,7 +89,8 @@ def read(parent, binding, request):
         require(len(result.stdout) <= 84 and len(result.stderr) <= 65536)
         events = [json.loads(line) for line in result.stderr.splitlines()]
         names = [e["event"] for e in events]
-        require(names.count("start") == 1 and
+        require([name for name in names if name in ("start", "cmd_name", "exit")]
+                == ["start", "cmd_name", "exit"] and
                 not set(names) & {"child_start", "child_exit", "exec", "error", "alias"} and
                 [e["name"] for e in events if e["event"] == "cmd_name"] == ["rev-parse"] and
                 [e["code"] for e in events if e["event"] == "exit"] == [result.returncode])
@@ -84,7 +99,9 @@ def read(parent, binding, request):
             require(observe(parent) == binding)
             return {"status": "unconfirmed", "git_exit": 1}
         require(result.returncode == 0)
-        values = result.stdout.decode("ascii").splitlines()
+        output = result.stdout.decode("ascii")
+        require(re.fullmatch(r"(?:[a-f0-9]{40}\r?\n){1,2}", output))
+        values = output.splitlines()
         require(all(OID.fullmatch(x) for x in values))
         require(values == [request["oid"]] if request["mode"] == "verify" else len(values) == 2)
         require(observe(parent) == binding)

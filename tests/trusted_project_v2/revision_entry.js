@@ -3,7 +3,7 @@ import { createHash } from "node:crypto"
 import { execFile } from "node:child_process"
 import fs from "node:fs"
 import { promisify } from "node:util"
-import { createProfile } from "./profile.js"
+import { guardTrust, key, protectedName, writeActions } from "./profile.js"
 import spec from "./binding.js"
 import { resource } from "./revision_resource.js"
 
@@ -11,7 +11,8 @@ const execute = promisify(execFile)
 const refused = "Проверка ревизий недоступна. Не повторяйте через оболочку."
 
 function verified() {
-  for (const [file, digest] of [[spec.python, spec.pythonDigest], [spec.reader, spec.digest]]) {
+  for (const [file, digest] of [[spec.python, spec.pythonDigest], [spec.reader, spec.digest],
+                                [spec.dependency, spec.dependencyDigest]]) {
     if (fs.realpathSync.native(file) !== file ||
         createHash("sha256").update(fs.readFileSync(file)).digest("hex") !== digest)
       throw Error(refused)
@@ -71,4 +72,46 @@ async function install(ctx, root) {
   })
 }
 
-export default createProfile(install)
+// Один испытательный профиль для обеих схем. Из общей политики берём запреты,
+// но не подключаем автоматические решения для файлов или инструмента статуса.
+async function setup(ctx) {
+  const {root, agent, preview} = ctx.options
+  if (root !== spec.root || ctx.location.directory !== root) return
+  if (ctx.app.version !== "2.4.6" || agent !== "build" || preview ||
+      !["linux", "win32"].includes(process.platform) ||
+      (spec.binding.parent_git !== null && ctx.location.project.directory !== root))
+    throw Error(refused)
+  await install(ctx, root)
+  const calls = new Map()
+  await ctx.tool.hook("execute.before", e => {
+    if (e.agent !== agent || e.codemode || e.automation) return
+    if (!["git_revision", "shell", "grep"].includes(e.tool) && !writeActions.has(e.tool)) return
+    const input = writeActions.has(e.tool) ? {path: e.input?.path, filePath: e.input?.filePath} :
+      structuredClone(e.input)
+    calls.set(key(e.sessionID, e.messageID, e.id), {tool: e.tool, input})
+  })
+  await ctx.tool.hook("execute.after", e => { calls.delete(key(e.sessionID, e.messageID, e.id)) })
+  await ctx.permission.hook("evaluate", e => {
+    if (e.effect === "deny") return
+    const call = e.source && calls.get(key(e.sessionID, e.source.messageID, e.source.id))
+    if (guardTrust(e, call) || e.agent !== agent) return
+    if (e.action === "external_directory") { e.effect = "ask"; return }
+    const protectedPath = s => typeof s === "string" && s.split(/[\\/]/).some(p => protectedName.test(p))
+    if ((["read", "edit"].includes(e.action) && e.resources.some(protectedPath)) ||
+        (["edit", "grep"].includes(e.action) && protectedPath(call?.input?.path))) {
+      e.effect = "deny"; return
+    }
+    if (e.action !== "shell") return
+    const only = e.resources.length === 1 && e.resources[0]
+    if (only && !e.metadata?.reason) {
+      if (call?.tool === "git_revision" && only === resource(call.input)) return
+      // Сохраняем только исходное решение для двух точных команд статуса.
+      if (call?.tool === "shell" && only === call.input?.command &&
+          Object.keys(call.input).length === 1 &&
+          ["git status --short", "git status --short --branch"].includes(only)) return
+    }
+    e.effect = "ask"
+  })
+}
+
+export default {id: "agent-toolchain.trusted-project-v2", setup}
