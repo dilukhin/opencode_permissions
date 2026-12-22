@@ -22,6 +22,8 @@ def commands(oid):
 
 def invoke(api, project, name, args, *, reject=None, capture_only=False, once=None):
     """Ровно один вызов. Разовое согласие допускается только для проверки второго отказа."""
+    if capture_only and once is not None:
+        raise ValueError("Нельзя совмещать наблюдение запроса и разовое согласие")
     previous = CALLS[:]
     CALLS[:] = [(name, args)]
     try:
@@ -31,6 +33,7 @@ def invoke(api, project, name, args, *, reject=None, capture_only=False, once=No
         route = f"/api/session/{session}"
         api(route + "/prompt", {"text": "Check the local revisions."})
         pending = []
+        once_replies = 0
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
             for row in api(route + "/permission")["data"]:
@@ -40,6 +43,8 @@ def invoke(api, project, name, args, *, reject=None, capture_only=False, once=No
                            and not pending[0][2])
                 api(route + "/permission/" + row["id"] + "/reply",
                     {"decision": "once" if approve else "reject"})
+                if approve:
+                    once_replies += 1
             if capture_only and pending:
                 # На 2.4.2 после reject может не быть idle. Для замера предложения
                 # достаточно самого запроса. Сервер завершается сразу после проверки.
@@ -56,11 +61,37 @@ def invoke(api, project, name, args, *, reject=None, capture_only=False, once=No
                  for p in m["content"] if p["type"] == "tool"]
         if len(tools) != 1 or tools[0]["name"] != name:
             raise AssertionError(("Не подтверждён одиночный вызов", name, len(tools)))
+        if once is not None and once_replies != 1:
+            raise AssertionError("Не подтверждено разовое согласие")
         if ([(a, r) for a, r, _ in pending] != [x for x in (once, reject) if x is not None]):
             raise AssertionError(("Не совпали ресурсы запроса", name, pending))
         return tools[0]["state"], pending
     finally:
         CALLS[:] = previous
+
+
+def check_once_reply():
+    """В паре ask/deny ранний отказ тоже даёт error, но не проверяет второй шаг."""
+    from unittest.mock import Mock
+
+    for save, expected in (([], "once"), (["unexpected"], "reject")):
+        api = Mock(side_effect=[
+            {"data": {"id": "test"}}, None,
+            {"data": [{"id": "question", "action": "git_revision", "resources": ["refs"], "save": save}]},
+            None, {"data": [{"type": "assistant", "content": [
+                {"type": "tool", "name": "git_revision", "state": {"status": "error"}}]}, {"type": "idle"}]},
+        ])
+        try:
+            invoke(api, Path.cwd(), "git_revision", {"mode": "refs"}, once=("git_revision", ["refs"]))
+        except AssertionError as error:
+            if not save or str(error) != "Не подтверждено разовое согласие":
+                raise
+        else:
+            if save:
+                raise AssertionError("Отказ засчитан как разовое согласие")
+        replies = [c.args for c in api.call_args_list if c.args[0].endswith("/reply")]
+        if replies != [("/api/session/test/permission/question/reply", {"decision": expected})]:
+            raise AssertionError("Не совпал ответ на запрос инструмента")
 
 
 def decision(api, route, command, expected, *, save=False):
@@ -79,6 +110,7 @@ def decision(api, route, command, expected, *, save=False):
 
 
 def baseline(binary, version, plugin, provider, ready):
+    check_once_reply()
     # Проверяем исходные предложения сохранить маску. Реальных одобрений команд нет.
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp).resolve()
