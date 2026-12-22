@@ -277,6 +277,32 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
             "policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
                          for name in ("git_revision:*", "shell:git --no-optional-locks *")]})
 
+        def layers(server):
+            agents = server("/api/agent")["data"]
+            rules, = [a["permissions"] for a in agents if a["id"] == "build"]
+            return rules, server("/api/permission/saved")["data"]
+
+        def control():
+            # Та же копия, те же команды и правила. Отличается только режим стенда.
+            original = base / "control"
+            package_trial(original, plugin, parent, binding, route=False)
+            options = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            options["plugins"][0]["package"] = str(original)
+            baseline = dict(env, OPENCODE_CONFIG_CONTENT=json.dumps(options))
+            questions = 0
+            with private_server(binary, parent, baseline) as server:
+                ready(server)
+                wait_for_agent(server, parent, "legacy")
+                stamp = layers(server)
+                for _ in range(2):
+                    for command in pair:
+                        failed, rows = invoke(server, parent, "shell", {"command": command},
+                                              reject=("shell", [command]))
+                        require(failed["status"] == "error" and not rows[0][2])
+                        questions += len(rows)
+                require(layers(server) == stamp and questions == 4)
+            return stamp, questions
+
         def check(request, values=None, reject=None):
             if route:
                 command = commands(request.get("oid", old), repository)[request["mode"] == "refs"]
@@ -299,10 +325,14 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
             settings["permission"]["git_revision"] = dict.fromkeys(("refs", "verify"), tool)
             settings["permission"]["bash"].update(dict.fromkeys(pair + commands(unknown, repository), shell))
             config.write_text(json.dumps({**settings, "provider": provider}), encoding="utf-8")
+            if route and tool == shell == "allow":
+                stamp, control_asks = control()
             with private_server(binary, parent, env) as api:
                 ready(api)
                 wait_for_agent(api, parent, "legacy")
                 if tool == shell == "allow":
+                    if route:
+                        require(layers(api) == stamp)
                     session = api("/api/session", {"agent": "build",
                                   "location": {"directory": str(parent)}})["data"]["id"]
                     for cmd in pair:
@@ -316,6 +346,11 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
                     for _ in range(2):
                         check(requests[0], [old])
                         check(requests[1], [head, old])
+                    if route:
+                        require(layers(api) == stamp)
+                        print(json.dumps({"same_rules": True, "control_asks": control_asks,
+                                          "control_rejections": 4, "routed_asks": 0, "routed_verified": 4,
+                                          "ui_prompts": None}), flush=True)
                     check({"mode": "verify", "oid": unknown},
                           ["Коммит не подтверждён локально (код Git 1). Причина не установлена."])
                     print(json.dumps({"parent_git": not plain, "unconfirmed": 1,
