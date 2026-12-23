@@ -313,7 +313,7 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
             else:
                 result, pending = invoke(api, parent, "git_revision", request, reject=reject, once=once)
             if once is not None:
-                require(all(not save for _, _, save in pending))
+                require(all(save == [] for _, _, save in pending))
             if values is None:
                 if result["status"] != "error" or any(s in json.dumps(result) for s in (head, old)
                                                        if s != request.get("oid")):

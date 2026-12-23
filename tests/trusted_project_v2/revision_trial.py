@@ -55,9 +55,10 @@ def invoke(api, project, name, args, *, reject=None, capture_only=False, once=No
         while time.monotonic() < deadline:
             questions = api(route + "/permission")["data"]
             for row in questions:
-                pending.append((row["action"], row["resources"], row.get("save") or []))
+                # В 2.4.6 при запрете сохранения поле save пропущено в JSON.
+                pending.append((row["action"], row["resources"], row.get("save", [])))
                 approve = (len(questions) == len(pending) == 1 and once == pending[0][:2]
-                           and matches_once(name, args, once) and row.get("save") == [])
+                           and matches_once(name, args, once) and pending[0][2] == [])
                 api(route + "/permission/" + row["id"] + "/reply",
                     {"decision": "once" if approve else "reject"})
                 if approve:
@@ -92,18 +93,25 @@ def check_once_reply():
     from unittest.mock import Mock
 
     verify, refs = commands("a" * 40, "sample")
+    omitted = object()
     for name, args, save, expected in (
         ("git_revision", {"mode": "refs"}, [], "once"),
+        ("git_revision", {"mode": "refs"}, omitted, "once"),
         ("git_revision", {"mode": "refs"}, ["unexpected"], "reject"),
         ("shell", {"command": refs}, [], "once"),
+        ("shell", {"command": refs}, omitted, "once"),
+        ("shell", {"command": refs}, None, "reject"),
         ("shell", {"command": refs}, ["unexpected"], "reject"),
         ("shell", {"command": refs, "workdir": "."}, [], "reject"),
         ("shell", {"command": refs + " "}, [], "reject"),
         ("shell", {"command": verify}, [], "reject"),
     ):
+        question = {"id": "question", "action": "git_revision", "resources": ["refs"]}
+        if save is not omitted:
+            question["save"] = save
         api = Mock(side_effect=[
             {"data": {"id": "test"}}, None,
-            {"data": [{"id": "question", "action": "git_revision", "resources": ["refs"], "save": save}]},
+            {"data": [question]},
             None, {"data": [{"type": "assistant", "content": [
                 {"type": "tool", "name": name, "state": {"status": "error"}}]}, {"type": "idle"}]},
         ])
