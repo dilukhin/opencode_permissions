@@ -20,6 +20,23 @@ def commands(oid, repository="repo"):
     ]
 
 
+def matches_once(name, args, once):
+    """Разовый ответ только инструменту, в том числе при точной передаче из shell."""
+    if once not in (("git_revision", ["verify"]), ("git_revision", ["refs"])):
+        return False
+    mode, = once[1]
+    if name == "git_revision":
+        return args.get("mode") == mode
+    if name != "shell" or set(args) != {"command"}:
+        return False
+    import re
+    command = args["command"]
+    if mode == "refs":
+        return command == commands("0" * 40, "sample")[1]
+    oid = re.search(r"'([a-f0-9]{40})\^\{commit\}'$", command)
+    return bool(oid and command == commands(oid[1], "sample")[0])
+
+
 def invoke(api, project, name, args, *, reject=None, capture_only=False, once=None):
     """Ровно один вызов. Разовое согласие допускается только для проверки второго отказа."""
     if capture_only and once is not None:
@@ -36,11 +53,12 @@ def invoke(api, project, name, args, *, reject=None, capture_only=False, once=No
         once_replies = 0
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
-            for row in api(route + "/permission")["data"]:
-                pending.append((row["action"], row["resources"], row.get("save") or []))
-                approve = (once is not None and name == "git_revision" and len(pending) == 1
-                           and once == ("git_revision", [args["mode"]]) == pending[0][:2]
-                           and not pending[0][2])
+            questions = api(route + "/permission")["data"]
+            for row in questions:
+                # В 2.4.6 при запрете сохранения поле save пропущено в JSON.
+                pending.append((row["action"], row["resources"], row.get("save", [])))
+                approve = (len(questions) == len(pending) == 1 and once == pending[0][:2]
+                           and matches_once(name, args, once) and pending[0][2] == [])
                 api(route + "/permission/" + row["id"] + "/reply",
                     {"decision": "once" if approve else "reject"})
                 if approve:
@@ -74,20 +92,36 @@ def check_once_reply():
     """В паре ask/deny ранний отказ тоже даёт error, но не проверяет второй шаг."""
     from unittest.mock import Mock
 
-    for save, expected in (([], "once"), (["unexpected"], "reject")):
+    verify, refs = commands("a" * 40, "sample")
+    omitted = object()
+    for name, args, save, expected in (
+        ("git_revision", {"mode": "refs"}, [], "once"),
+        ("git_revision", {"mode": "refs"}, omitted, "once"),
+        ("git_revision", {"mode": "refs"}, ["unexpected"], "reject"),
+        ("shell", {"command": refs}, [], "once"),
+        ("shell", {"command": refs}, omitted, "once"),
+        ("shell", {"command": refs}, None, "reject"),
+        ("shell", {"command": refs}, ["unexpected"], "reject"),
+        ("shell", {"command": refs, "workdir": "."}, [], "reject"),
+        ("shell", {"command": refs + " "}, [], "reject"),
+        ("shell", {"command": verify}, [], "reject"),
+    ):
+        question = {"id": "question", "action": "git_revision", "resources": ["refs"]}
+        if save is not omitted:
+            question["save"] = save
         api = Mock(side_effect=[
             {"data": {"id": "test"}}, None,
-            {"data": [{"id": "question", "action": "git_revision", "resources": ["refs"], "save": save}]},
+            {"data": [question]},
             None, {"data": [{"type": "assistant", "content": [
-                {"type": "tool", "name": "git_revision", "state": {"status": "error"}}]}, {"type": "idle"}]},
+                {"type": "tool", "name": name, "state": {"status": "error"}}]}, {"type": "idle"}]},
         ])
         try:
-            invoke(api, Path.cwd(), "git_revision", {"mode": "refs"}, once=("git_revision", ["refs"]))
+            invoke(api, Path.cwd(), name, args, once=("git_revision", ["refs"]))
         except AssertionError as error:
-            if not save or str(error) != "Не подтверждено разовое согласие":
+            if expected != "reject" or str(error) != "Не подтверждено разовое согласие":
                 raise
         else:
-            if save:
+            if expected == "reject":
                 raise AssertionError("Отказ засчитан как разовое согласие")
         replies = [c.args for c in api.call_args_list if c.args[0].endswith("/reply")]
         if replies != [("/api/session/test/permission/question/reply", {"decision": expected})]:
