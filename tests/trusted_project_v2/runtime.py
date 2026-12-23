@@ -79,6 +79,7 @@ def main(binary, version):
             from structured_revision import exercise_revisions
             exercise_revisions(binary, plugin, provider, ready, plain=True)
             exercise_revisions(binary, plugin, provider, ready)
+            exercise_revisions(binary, plugin, provider, ready, plain=True, route=True)
             exercise_status(binary, plugin, provider, ready)
             exercise(binary, project, env, config, provider, ready)
             exercise_branch(binary, plugin, provider, ready, sample)

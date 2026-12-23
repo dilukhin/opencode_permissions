@@ -19,9 +19,10 @@ from toolchain_state import canonical_state_dir
 HERE = Path(__file__).resolve().parent
 
 
-def fixture(parent, env, *, plain=False):
+def fixture(parent, env, *, plain=False, repository="repo"):
+    require(repository in ("repo", "sample"))
     parent.mkdir()
-    target = parent / "repo"
+    target = parent / repository
     target.mkdir()
 
     def git(directory, *args):
@@ -46,7 +47,7 @@ def fixture(parent, env, *, plain=False):
     (state / "manifest.json").write_text(json.dumps(empty_manifest()))
     _change(state, "add", str(parent), ["git_read"])
     try:
-        observe(parent)
+        observe(parent, repository)
     except ValueError:
         pass
     else:
@@ -54,7 +55,7 @@ def fixture(parent, env, *, plain=False):
     if plain:
         _change(state, "remove", str(parent))
     _change(state, "add", str(target), ["git_read"])
-    missing = observe(parent)
+    missing = observe(parent, repository)
     # refs отсутствует. Git может успеть напечатать HEAD до ошибки второй ссылки.
     try:
         read(parent, missing, {"mode": "refs"})
@@ -68,7 +69,8 @@ def fixture(parent, env, *, plain=False):
 
 def scan_checks(parent, state, binding, head, old):
     from revision_reader import fixture_metadata
-    target = parent / "repo"
+    repository = binding["repository"]
+    target = parent / repository
     refs = {"mode": "refs"}
     verify = {"mode": "verify", "oid": old}
 
@@ -101,7 +103,7 @@ def scan_checks(parent, state, binding, head, old):
                 else:
                     raise AssertionError("Результат выдан после отзыва при обходе")
             require(_change(state, "add", str(target), ["git_read"]))
-            require(observe(parent) == binding)
+            require(observe(parent, repository) == binding)
 
     for request, reply in ((refs, response(0, f"{head}\v{old}\n".encode())),
                            (verify, response(1, b"", reverse=True))):
@@ -114,9 +116,9 @@ def scan_checks(parent, state, binding, head, old):
                 raise AssertionError("Принят повреждённый ответ Git")
 
 
-def reader_checks(parent, state, head, old):
-    binding = observe(parent)
-    target = parent / "repo"
+def reader_checks(parent, state, head, old, repository="repo"):
+    binding = observe(parent, repository)
+    target = parent / repository
     refs = {"mode": "refs"}
     verify = {"mode": "verify", "oid": old}
 
@@ -135,6 +137,8 @@ def reader_checks(parent, state, head, old):
                 {**verify, "oid": old + "; echo fixture"}, {**verify, "oid": old[:-1]}):
         blocked(bad)
     blocked(refs, expected={**binding, "parent": "changed"})
+    blocked(refs, expected={**binding, "repository": "../other"})
+    blocked({**refs, "repository": repository})
     if binding["parent_git"] is None:
         (parent / ".git").mkdir()
         try:
@@ -156,7 +160,7 @@ def reader_checks(parent, state, head, old):
     candidate = parent.parent / "test-git"
     candidate.write_bytes(b"fixture-a")
     with patch.object(reader, "executable", return_value=candidate):
-        recorded = observe(parent)
+        recorded = observe(parent, repository)
         candidate.write_bytes(b"fixture-b")
         blocked(refs, expected=recorded)
     blocked(refs, expected={**binding, "target": {**binding["target"], "git": "changed"}})
@@ -189,10 +193,10 @@ def reader_checks(parent, state, head, old):
 
     observed = 0
 
-    def revoke_before_launch(directory):
+    def revoke_before_launch(directory, name):
         nonlocal observed
         observed += 1
-        baseline = observe(directory)
+        baseline = observe(directory, name)
         _change(state, "remove", str(target))
         return baseline
 
@@ -224,11 +228,11 @@ def reader_checks(parent, state, head, old):
             raise AssertionError("Результат выдан после отзыва")
     blocked(verify)
     _change(state, "add", str(target), ["git_read"])
-    require(observe(parent) == binding)
+    require(observe(parent, repository) == binding)
     return binding
 
 
-def package_trial(package, plugin, parent, binding):
+def package_trial(package, plugin, parent, binding, *, route=False):
     package.mkdir()
     # Общие защитные функции экспортируются только из одноразовой копии.
     code = (plugin / "profile.js").read_text(encoding="utf-8")
@@ -242,29 +246,30 @@ def package_trial(package, plugin, parent, binding):
     python = Path(sys.executable).resolve(strict=True)
     source = HERE / "revision_reader.py"
     dependency = Path(reader.__file__).resolve(strict=True)
-    spec = {"dependency": str(dependency), "dependencyDigest": hashlib.sha256(dependency.read_bytes()).hexdigest(),
+    spec = {"route": route, "dependency": str(dependency), "dependencyDigest": hashlib.sha256(dependency.read_bytes()).hexdigest(),
             "root": str(parent), "python": str(python), "reader": str(source), "binding": binding,
             "pythonDigest": hashlib.sha256(python.read_bytes()).hexdigest(),
             "digest": hashlib.sha256(source.read_bytes()).hexdigest()}
     (package / "binding.js").write_text("export default " + json.dumps(spec) + "\n", encoding="utf-8")
 
 
-def exercise_revisions(binary, plugin, provider, ready, *, plain=False):
+def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=False):
+    repository = "sample" if route else "repo"
     with tempfile.TemporaryDirectory() as temp:
         base = Path(temp).resolve()
         parent, package = base / "parent", base / "package"
         env = isolated_env(base / "home")
         with patch.dict(os.environ, {k: env[k] for k in ("LOCALAPPDATA", "XDG_STATE_HOME")}):
-            state, head, old = fixture(parent, env, plain=plain)
+            state, head, old = fixture(parent, env, plain=plain, repository=repository)
 
             (parent / "sample.txt").write_text("sample\n", encoding="utf-8")
-            binding = reader_checks(parent, state, head, old)
-            package_trial(package, plugin, parent, binding)
+            binding = reader_checks(parent, state, head, old, repository)
+            package_trial(package, plugin, parent, binding, route=route)
         shutil.copyfile(HERE / "revision_policy.mjs", package / "revision_policy.mjs")
         subprocess.run(["node", "revision_policy.mjs"], cwd=package, env=env, check=True, timeout=30)
         config = Path(env["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
         config.parent.mkdir(parents=True)
-        pair = commands(old)
+        pair = commands(old, repository)
         requests = [{"mode": "verify", "oid": old}, {"mode": "refs"}]
         unknown = "a" * 40
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({
@@ -272,8 +277,38 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False):
             "policies": [{"action": "experimental.permission.save", "resource": name, "effect": "deny"}
                          for name in ("git_revision:*", "shell:git --no-optional-locks *")]})
 
+        def layers(server):
+            agents = server("/api/agent")["data"]
+            rules, = [a["permissions"] for a in agents if a["id"] == "build"]
+            return rules, server("/api/permission/saved")["data"]
+
+        def control():
+            # Та же копия, те же команды и правила. Отличается только режим стенда.
+            original = base / "control"
+            package_trial(original, plugin, parent, binding, route=False)
+            options = json.loads(env["OPENCODE_CONFIG_CONTENT"])
+            options["plugins"][0]["package"] = str(original)
+            baseline = dict(env, OPENCODE_CONFIG_CONTENT=json.dumps(options))
+            questions = 0
+            with private_server(binary, parent, baseline) as server:
+                ready(server)
+                wait_for_agent(server, parent, "legacy")
+                stamp = layers(server)
+                for _ in range(2):
+                    for command in pair:
+                        failed, rows = invoke(server, parent, "shell", {"command": command},
+                                              reject=("shell", [command]))
+                        require(failed["status"] == "error" and not rows[0][2])
+                        questions += len(rows)
+                require(layers(server) == stamp and questions == 4)
+            return stamp, questions
+
         def check(request, values=None, reject=None):
-            result, pending = invoke(api, parent, "git_revision", request, reject=reject)
+            if route:
+                command = commands(request.get("oid", old), repository)[request["mode"] == "refs"]
+                result, pending = invoke(api, parent, "shell", {"command": command}, reject=reject)
+            else:
+                result, pending = invoke(api, parent, "git_revision", request, reject=reject)
             if values is None:
                 if result["status"] != "error" or any(s in json.dumps(result) for s in (head, old)
                                                        if s != request.get("oid")):
@@ -282,38 +317,50 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False):
                 if result["status"] != "completed" or pending:
                     raise AssertionError(("Нет результата", request["mode"], result["status"]))
                 output = "".join(p.get("text", "") for p in result["content"])
-                require(output.strip().splitlines() == values)
+                require(output.strip().splitlines() == (["git_revision"] if route else []) + values)
 
         from itertools import product
         for tool, shell in product(("allow", "ask", "deny"), repeat=2):
             settings = json.loads(LEGACY.read_bytes())
             settings["permission"]["git_revision"] = dict.fromkeys(("refs", "verify"), tool)
-            settings["permission"]["bash"].update(dict.fromkeys(pair + commands(unknown), shell))
+            settings["permission"]["bash"].update(dict.fromkeys(pair + commands(unknown, repository), shell))
             config.write_text(json.dumps({**settings, "provider": provider}), encoding="utf-8")
+            if route and tool == shell == "allow":
+                stamp, control_asks = control()
             with private_server(binary, parent, env) as api:
                 ready(api)
                 wait_for_agent(api, parent, "legacy")
                 if tool == shell == "allow":
+                    if route:
+                        require(layers(api) == stamp)
                     session = api("/api/session", {"agent": "build",
                                   "location": {"directory": str(parent)}})["data"]["id"]
                     for cmd in pair:
                         decision(api, f"/api/session/{session}/permission", cmd, "ask")
+                        if route:
+                            # Без живого вызова инструмент не должен менять решение для строки.
+                            continue
                         failed, rows = invoke(api, parent, "shell", {"command": cmd},
                                               reject=("shell", [cmd]))
                         require(failed["status"] == "error" and not rows[0][2])
                     for _ in range(2):
                         check(requests[0], [old])
                         check(requests[1], [head, old])
+                    if route:
+                        require(layers(api) == stamp)
+                        print(json.dumps({"same_rules": True, "control_asks": control_asks,
+                                          "control_rejections": 4, "routed_asks": 0, "routed_verified": 4,
+                                          "ui_prompts": None}), flush=True)
                     check({"mode": "verify", "oid": unknown},
                           ["Коммит не подтверждён локально (код Git 1). Причина не установлена."])
                     print(json.dumps({"parent_git": not plain, "unconfirmed": 1,
-                                      "direct_shell_asks": 2, "verified_revision_results": 4,
+                                      "routed": route, "direct_shell_asks": 0 if route else 2, "verified_revision_results": 4,
                                       "revision_asks": 0, "ui_prompts": None}), flush=True)
-                    _change(state, "remove", str(parent / "repo"))
+                    _change(state, "remove", str(parent / repository))
                     for request in requests:
                         check(request)
                     check({"mode": "verify", "oid": unknown})
-                    _change(state, "add", str(parent / "repo"), ["git_read"])
+                    _change(state, "add", str(parent / repository), ["git_read"])
                 else:
                     for command, request in zip(pair, requests):
                         reject = None
@@ -322,11 +369,11 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False):
                         elif tool == "allow" and shell == "ask":
                             reject = ("shell", [command])
                         check(request, reject=reject)
-                        if tool == "ask" and shell in ("ask", "deny"):
+                        if not route and tool == "ask" and shell in ("ask", "deny"):
                             # Продолжение только после точного вопроса инструмента.
                             # Второй вопрос отклоняем, до Git дело не доходит.
                             failed, _ = invoke(api, parent, "git_revision", request, once=reject,
                                                reject=("shell", [command]) if shell == "ask" else None)
                             require(failed["status"] == "error")
-                print(json.dumps({"revision_modes": 2, "tool": tool, "shell": shell,
+                print(json.dumps({"revision_modes": 2, "routed": route, "tool": tool, "shell": shell,
                                   "ui_prompts": None, "deployment_authorized": False}), flush=True)

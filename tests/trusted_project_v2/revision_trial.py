@@ -12,8 +12,8 @@ from run_opencode_v2_permissions import LEGACY, isolated_env, private_server, wa
 PREFIX = "git --no-optional-locks *"
 
 
-def commands(oid):
-    directory = r".\repo" if sys.platform == "win32" else "./repo"
+def commands(oid, repository="repo"):
+    directory = (".\\" if sys.platform == "win32" else "./") + repository
     return [
         f"git --no-optional-locks --no-lazy-fetch -C {directory} rev-parse --verify '{oid}^{{commit}}'",
         f"git --no-optional-locks -C {directory} rev-parse HEAD origin/main",
