@@ -246,7 +246,8 @@ def package_trial(package, plugin, parent, binding, *, route=False):
     python = Path(sys.executable).resolve(strict=True)
     source = HERE / "revision_reader.py"
     dependency = Path(reader.__file__).resolve(strict=True)
-    spec = {"route": route, "dependency": str(dependency), "dependencyDigest": hashlib.sha256(dependency.read_bytes()).hexdigest(),
+    spec = {"route": route, "launchLog": str(package / "launches"),
+            "dependency": str(dependency), "dependencyDigest": hashlib.sha256(dependency.read_bytes()).hexdigest(),
             "root": str(parent), "python": str(python), "reader": str(source), "binding": binding,
             "pythonDigest": hashlib.sha256(python.read_bytes()).hexdigest(),
             "digest": hashlib.sha256(source.read_bytes()).hexdigest()}
@@ -267,6 +268,8 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
             package_trial(package, plugin, parent, binding, route=route)
         shutil.copyfile(HERE / "revision_policy.mjs", package / "revision_policy.mjs")
         subprocess.run(["node", "revision_policy.mjs"], cwd=package, env=env, check=True, timeout=30)
+        launches = package / "launches"
+        launches.write_bytes(b"")  # Не учитываем имитацию запусков в revision_policy.
         config = Path(env["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
         config.parent.mkdir(parents=True)
         pair = commands(old, repository)
@@ -303,12 +306,14 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
                 require(layers(server) == stamp and questions == 4)
             return stamp, questions
 
-        def check(request, values=None, reject=None):
+        def check(request, values=None, reject=None, *, once=None):
             if route:
                 command = commands(request.get("oid", old), repository)[request["mode"] == "refs"]
-                result, pending = invoke(api, parent, "shell", {"command": command}, reject=reject)
+                result, pending = invoke(api, parent, "shell", {"command": command}, reject=reject, once=once)
             else:
-                result, pending = invoke(api, parent, "git_revision", request, reject=reject)
+                result, pending = invoke(api, parent, "git_revision", request, reject=reject, once=once)
+            if once is not None:
+                require(all(not save for _, _, save in pending))
             if values is None:
                 if result["status"] != "error" or any(s in json.dumps(result) for s in (head, old)
                                                        if s != request.get("oid")):
@@ -343,9 +348,11 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
                         failed, rows = invoke(api, parent, "shell", {"command": cmd},
                                               reject=("shell", [cmd]))
                         require(failed["status"] == "error" and not rows[0][2])
+                    before = launches.stat().st_size
                     for _ in range(2):
                         check(requests[0], [old])
                         check(requests[1], [head, old])
+                    require(launches.stat().st_size == before + 4)
                     if route:
                         require(layers(api) == stamp)
                         print(json.dumps({"same_rules": True, "control_asks": control_asks,
@@ -362,6 +369,9 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
                     check({"mode": "verify", "oid": unknown})
                     _change(state, "add", str(parent / repository), ["git_read"])
                 else:
+                    before = launches.stat().st_size
+                    stamp = layers(api)
+                    once_count = 0
                     for command, request in zip(pair, requests):
                         reject = None
                         if tool == "ask":
@@ -369,11 +379,15 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
                         elif tool == "allow" and shell == "ask":
                             reject = ("shell", [command])
                         check(request, reject=reject)
-                        if not route and tool == "ask" and shell in ("ask", "deny"):
+                        if tool == "ask" and shell in ("ask", "deny"):
                             # Продолжение только после точного вопроса инструмента.
                             # Второй вопрос отклоняем, до Git дело не доходит.
-                            failed, _ = invoke(api, parent, "git_revision", request, once=reject,
-                                               reject=("shell", [command]) if shell == "ask" else None)
-                            require(failed["status"] == "error")
+                            check(request, once=reject, reject=("shell", [command]) if shell == "ask" else None)
+                            once_count += 1
+                    require(launches.stat().st_size == before and layers(api) == stamp)
+                    if once_count:
+                        print(json.dumps({"routed": route, "shell": shell, "revision_once": once_count,
+                                          "shell_rejections": once_count if shell == "ask" else 0,
+                                          "reader_launches": 0, "saved_unchanged": True}), flush=True)
                 print(json.dumps({"revision_modes": 2, "routed": route, "tool": tool, "shell": shell,
                                   "ui_prompts": None, "deployment_authorized": False}), flush=True)

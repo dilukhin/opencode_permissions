@@ -59,6 +59,8 @@ async function install(ctx, root, calls) {
           verified()
           if (call.signal.aborted || ctx.location.directory !== root ||
               calls.get(key(call.sessionID, call.messageID, call.id)) !== active) throw Error()
+          // Одноразовый стенд считает попытки запуска без записи команд и путей.
+          fs.appendFileSync(spec.launchLog, "1")
           const child = execute(spec.python, ["-I", "-B", "-S", spec.reader],
             {cwd: root, env, shell: false, windowsHide: true, timeout: 15000,
              signal: call.signal, maxBuffer: 4096, encoding: "utf8"})
