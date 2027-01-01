@@ -50,6 +50,18 @@ class Event:
     sequence: int = 0
 
 
+def bound(event):
+    k, b = event.key, event.binding
+    # A decision-only probe never creates a message or tool part.
+    decision = (k.kind == "task" and b.action == "deny" and event.name == "result"
+                and event.value == "denied" and b.message == b.part == 0)
+    return ((decision or (b.message and b.part))
+            and b.complete and b.scoped and b.target and b.job and b.operation
+            and b.attempt and b.policy and b.route and b.model and b.goal
+            and b.actor and b.action and k.session and k.request and k.generation
+            and k.server and k.project and k.kind in {"permission", "form", "task"})
+
+
 def outcome(event):
     if event.binding.action == "shell":
         expected = event.binding.expected_hash
@@ -82,6 +94,7 @@ class Observer:
     delivered: dict = field(default_factory=dict)
     conflicts: set = field(default_factory=set)
     suspended: set = field(default_factory=set)
+    invalid: set = field(default_factory=set)
     unknown: set = field(default_factory=set)
     eligible: set = field(default_factory=set)
     withdrawn: set = field(default_factory=set)
@@ -122,16 +135,24 @@ class Observer:
         if k in self.conflicts:
             return
         if name in {"closed", "shutdown"}:
+            if k in self.suspended:
+                self.invalid.add(k)
             self.retire(k)
             return
         if name == "result":
+            # A late delivery cannot stand in for independent recovery.
+            if k in self.suspended or k in self.recovered or k in self.invalid:
+                return
             self.retire(k)
-            value = outcome(event)
+            value = outcome(event) if bound(event) else None
             if value is None:
+                self.invalid.add(k)
                 self.anomalies.add("unverified")
                 self.unknown.add(k)
                 self.outcomes.pop(k, None)
                 return
+            # A missed advice deadline says nothing about a verified execution.
+            self.unknown.discard(k)
             old = self.outcomes.setdefault(k, value)
             if old != value:
                 self.outcomes.pop(k, None)
@@ -144,11 +165,7 @@ class Observer:
             if not first or k in self.suspended:
                 return
             self.signals.add(k)
-            if not (b.message and b.part and b.complete and b.scoped and b.target
-                    and b.job and b.operation and b.attempt and b.policy and b.route and b.model
-                    and b.goal and b.actor and b.action and k.session and k.request
-                    and k.generation and k.server and k.project
-                    and k.kind in {"permission", "form"}):
+            if k.kind not in {"permission", "form"} or not bound(event):
                 self.unknown.add(k)
                 return
             self.pending[k] = b

@@ -83,3 +83,32 @@ class ShadowTest(unittest.TestCase):
             self.assertEqual(bool(state.outcomes), reason == "verified")
         state = replay([replace(e, name="disconnect"), e, replace(e, name="tick")], True)
         self.assertFalse(state.signals or state.pending or state.delivered)
+
+    def test_result_cannot_replace_missing_binding_or_recovery(self):
+        for shadow in (False, True):
+            start = Event("open")
+            ok = replace(start, name="result", value="verified")
+            lost = replace(start, name="disconnect")
+            for bad in (Binding(message=0), Binding(part=0), Binding(scoped=False),
+                        Binding(complete=False), Binding(job=0)):
+                unbound = replace(ok, binding=bad)
+                for events in ((unbound,), (replace(start, binding=bad), unbound)):
+                    state = replay(events, shadow)
+                    self.assertEqual(state.unknown, {start.key})
+                    self.assertFalse(state.outcomes)
+            for events in ((start, lost, ok), (start, lost, Event("closed"), ok),
+                           (replace(ok, value="model_claim"), ok)):
+                state = replay(events, shadow)
+                self.assertEqual(state.unknown, {start.key})
+                self.assertFalse(state.outcomes)
+            recovered = replace(ok, name="recovered")
+            state = replay((start, lost, ok, recovered, ok), shadow)
+            self.assertEqual(state.recovered, {start.key})
+            self.assertFalse(state.outcomes or state.unknown)
+
+    def test_timeout_does_not_invalidate_independent_result(self):
+        e = Event("open", binding=Binding(action="directory"))
+        state = replay((e, replace(e, name="tick", elapsed_ms=2000),
+                        replace(e, name="result", value="verified")), True)
+        self.assertEqual(state.outcomes, {e.key: "verified"})
+        self.assertFalse(state.unknown or state.delivered)

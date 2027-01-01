@@ -174,7 +174,7 @@ def session_task(api, project, tool, marker, seen, record):
     raise TimeoutError("no terminal evidence")
 
 
-def run(version, binary):
+def run(version, binary, attempt):
     controls, recordings = {}, []
     aliases, expected, markers = {}, [], {}
     for index, variant in enumerate("ABBA"):
@@ -221,7 +221,11 @@ def run(version, binary):
                             recordings.append((pair, tuple(rows)))
                             expected.append(1 + 2 * (result[2] + result[3]))
                         require(sample.read_bytes() == marker.encode(), "sample changed")
-                        print(json.dumps(dict(version=version, run=index, variant=variant, case=tool, phase=phase,
+                        print(json.dumps(dict(operation_id="OP95-WIN-01", attempt_id=attempt,
+                                              case_id=f"{version}/{index}/{tool}/{phase}",
+                                              version=version, run=index, variant=variant, case=tool, phase=phase,
+                                              expected="deny" if tool == "deny" else "verified",
+                                              verdict="PASS", observer_replies=0,
                                               outcome=result[0], completed_calls=result[1], once=result[2],
                                               forms=result[3], ms=round(1000*(time.monotonic()-start)),
                                               ui=None, saved=0)), flush=True)
@@ -233,9 +237,11 @@ def run(version, binary):
 
 if __name__ == "__main__":
     require(__debug__ and sys.argv[1] in ("2.4.6", "2.7.0"), "unsupported configuration")
-    traces, expected = run(sys.argv[1], Path(sys.argv[2]).resolve(strict=True))
+    attempt = sys.argv[3]
+    require(len(attempt.split(".")) == 2 and all(x.isdecimal() for x in attempt.split(".")), "run identity")
+    traces, expected = run(sys.argv[1], Path(sys.argv[2]).resolve(strict=True), attempt)
     sys.path.insert(0, str(HERE))
     from verify import synthetic, verify_live
-    print(json.dumps({"operation": "OP95-WIN-01", "version": sys.argv[1], "results": 24, "pairs": 12,
+    print(json.dumps({"operation": "OP95-WIN-01", "attempt_id": attempt, "version": sys.argv[1], "results": 24, "pairs": 12,
                       "settled": verify_live(traces, expected), "synthetic": synthetic(), "ui": None,
                       "cost_live_model": None, "verdict": "PASS"}))

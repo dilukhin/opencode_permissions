@@ -49,4 +49,4 @@ jobs:
           echo "$DIGEST  release.zip" | sha256sum --check
           python -m zipfile -e release.zip .
           sha256sum opencode.exe
-          python -I -B "$GITHUB_WORKSPACE/tests/curator_shadow/controller.py" "$VERSION" ./opencode.exe
+          python -I -B "$GITHUB_WORKSPACE/tests/curator_shadow/controller.py" "$VERSION" ./opencode.exe "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT"
