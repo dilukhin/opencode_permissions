@@ -208,6 +208,8 @@ def environment(key):
                AGENT_TOOLCHAIN_DATA_DIR=data / "toolchain")
     if SINGLE:
         env["PAIR_SINGLE"] = "1"
+        env["PAIR_SID"] = IDS[key]
+        env["PAIR_SERVICE"] = current_sid()
     if GIT_PATH:
         git = Path((ROOT / "tools/git.txt").read_text(encoding="utf-8"))
         if not git.is_absolute() or git.name.lower() != "git.exe" or not git.is_file():

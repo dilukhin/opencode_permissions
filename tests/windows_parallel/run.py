@@ -37,7 +37,7 @@ def run(*args):
     return subprocess.run(args, check=True, capture_output=True, timeout=40)
 
 
-def setup(root, account, name, mode):
+def setup(root, account, name, mode, suite):
     system = Path(os.environ["SystemRoot"]) / "System32"
     acl = system / "icacls.exe"
     src = HERE.parents[1] / "downstream"
@@ -121,7 +121,8 @@ def setup(root, account, name, mode):
         if mode.removesuffix("_git") in ("control_server", "restricted_server"):
             (data / "server-temp").mkdir()
             (data / "plain").mkdir()
-            run(shutil.which("git.exe"), "init", "-q", "--initial-branch=fixture", str(data / "repo"))
+            if suite == "legacy":
+                run(shutil.which("git.exe"), "init", "-q", "--initial-branch=fixture", str(data / "repo"))
         if mode == "container":
             base_dir = data / "LOCALAPPDATA/Packages" / packages[k]
             for part in ("AC/Temp", "TempState", "LocalState", "LocalCache", "LocalCache/Local/Temp"):
@@ -254,7 +255,7 @@ def main(mode, suite):
         run(sc, "create", name, "binPath=", '"' + str(image) + '"', "start=", "demand", "obj=", account)
         try:
             run(sc, "privs", name, "SeChangeNotifyPrivilege")
-            size = setup(root, account, name, mode)
+            size = setup(root, account, name, mode, suite)
             (root / "control/suite").write_text(suite, encoding="ascii")
             evaluate_result = single_result if suite == "single" else evaluate
             print("shared_exe_bytes", size, flush=True)

@@ -175,7 +175,7 @@ def observe_server(preview):
                     low = block.lower()
                     if any(k in low for k in (b"spawn", b"error", b"failed", b"denied", b"eperm", b"eacces")):
                         terms = [w.replace(" ", "_") for w in words if w.encode() in low]
-                        if terms not in seen and len(seen) < 6:
+                        if terms not in seen and len(seen) < 4:
                             seen.append(terms)
             (DATA / "server_terms").write_text(json.dumps(seen))
         threading.Thread(target=drain, daemon=True).start()
@@ -185,15 +185,49 @@ def observe_server(preview):
         DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
 
 
-def pipe_check(mask):
+def pipe_acl(server):
+    """Только признаки DACL собственного канала. Строки SID не выходят в журнал."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    adv = c.WinDLL("advapi32")
+    sd = c.c_void_p()
+    status = adv.GetSecurityInfo(w.HANDLE(server), 1, 4, None, None, None, None, c.byref(sd))
+    require(status == 0, 51)
+    value = w.LPWSTR()
+    try:
+        require(adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd, 1, 4, c.byref(value), None), 52)
+        return [int(";;;" + os.environ[key] + ")" in value.value) for key in ("PAIR_SERVICE", "PAIR_SID")]
+    finally:
+        if value:
+            c.windll.kernel32.LocalFree(value)
+        c.windll.kernel32.LocalFree(sd)
+
+
+def pipe_check(mask, details, explicit=False):
     """Проверить открытие только собственного временного канала с масками вывода libuv."""
     name = r"\\.\pipe\PairCheck-" + os.urandom(16).hex()
+    import ctypes as c
+    sd = c.c_void_p()
+    attributes = None
+    if explicit:
+        # Только новый одноразовый канал и уже назначенные SID. Без прав посторонних.
+        acl = "D:P" + "".join("(A;;GA;;;" + os.environ[k] + ")" for k in ("PAIR_SERVICE", "PAIR_SID"))
+        require(c.windll.advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            c.c_wchar_p(acl), 1, c.byref(sd), None), 53)
+        attributes = (c.c_void_p * 3)(24, sd.value, 0)
     try:
         # FIRST_PIPE_INSTANCE, OVERLAPPED, INBOUND.
-        server = _winapi.CreateNamedPipe(name, 0x40080001 | mask, 0, 1, 65536, 65536, 0, 0)
+        server = _winapi.CreateNamedPipe(name, 0x40080001 | mask | 0x20000, 0, 1, 65536, 65536, 0,
+                                         c.addressof(attributes) if explicit else 0)
     except OSError as exc:
         return -exc.winerror
+    finally:
+        if sd:
+            c.windll.kernel32.LocalFree(sd)
     try:
+        if mask:
+            details["explicit_acl" if explicit else "default_acl"] = pipe_acl(server)
         # Вывод дочернего процесса. GENERIC_WRITE и FILE_READ_ATTRIBUTES.
         client = _winapi.CreateFile(name, 0x40000080 | mask, 0, 0, 3, 0, 0)
         _winapi.CloseHandle(client)
@@ -246,8 +280,19 @@ def client():
         except OSError as exc:
             details[label] = -exc.winerror
     if os.getenv("PAIR_SINGLE") == "1":
-        details["pipe"] = pipe_check(0)
-        details["pipe_dac"] = pipe_check(0x40000)
+        details["pipe"] = pipe_check(0, details)
+        details["pipe_dac"] = pipe_check(0x40000, details)
+        details["pipe_private"] = pipe_check(0x40000, details, True)
+        # Отдельная штатная копия, созданная самим исполнителем без safe.directory.
+        own = DATA / "repo"
+        own.mkdir()
+        subprocess.run([git, "init", "-q", "--initial-branch=fixture", str(own)],
+                       capture_output=True, timeout=10, check=True)
+        direct = subprocess.run([git, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+                                cwd=own, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        details["own_repo"] = direct.returncode
+        details["own_root"] = int(direct.returncode == 0 and len(direct.stdout.splitlines()) == 3
+                                  and own.samefile(os.fsdecode(direct.stdout.splitlines()[-1])))
         for label, flags in (("visible", 0), ("hidden", subprocess.CREATE_NO_WINDOW)):
             try:
                 result = subprocess.run([git, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
