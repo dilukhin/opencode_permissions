@@ -12,6 +12,9 @@ import threading
 import time
 from urllib.parse import urlencode
 
+if not __debug__:
+    raise RuntimeError("The question fixture requires assertions")
+
 from runtime import LEGACY, isolated_env, private_server
 from run_opencode_v2_permissions import wait_for_agent
 
@@ -154,11 +157,18 @@ def selected_answers(form, selections):
     return answer
 
 
+def check_empty(api, route, saved):
+    approvals = api(saved)["data"]
+    permissions = api(route + "/permission")["data"]
+    forms = api(route + "/form")["data"]
+    if approvals or permissions or forms:
+        raise AssertionError("Unexpected saved approval or pending interaction")
+
+
 def observe(api, project, asks_per_call, batches, answers, selections, *, timeout=45, counter=None):
     session, route = create_session(api, project)
     saved = "/api/permission/saved?" + urlencode({"location[directory]": str(project)})
-    assert api(saved)["data"] == [], "Fresh project has saved approvals"
-    assert not api(route + "/permission")["data"] and not api(route + "/form")["data"]
+    check_empty(api, route, saved)
     api(route + "/prompt", {"text": "Ask the fixture questions."})
     asks = 0
     forms = 0
@@ -226,8 +236,7 @@ def observe(api, project, asks_per_call, batches, answers, selections, *, timeou
                 message["id"] != calls[-1][0] for message in messages if message["type"] == "assistant"
                 if any(part["type"] == "text" and part["text"] == DONE for part in message["content"])
             ), "Missing continuation after the tool call"
-            assert not api(route + "/permission")["data"] and not api(route + "/form")["data"]
-            assert api(saved)["data"] == [], "Question added a saved approval"
+            check_empty(api, route, saved)
             return asks, forms, route
         time.sleep(0.1)
     raise TimeoutError(f"Question did not settle (technical={asks}, forms={forms})")
@@ -259,8 +268,8 @@ def fixture(binary, baseline, provider, stage, project_config=None):
     with prepared_fixture(binary, baseline, provider, project_config) as (project, env):
         with private_server(binary, project, env) as api:
             wait_for_agent(api, project, stage)
-            assert not any(plugin.get("id") == "agent-toolchain.trusted-project-v2"
-                           for plugin in api("/api/plugin")["data"])
+            plugins = api("/api/plugin")["data"]
+            assert not any(plugin.get("id") == "agent-toolchain.trusted-project-v2" for plugin in plugins)
             yield api, project, env
 
 
@@ -270,8 +279,6 @@ ALLOW_QUESTION = {"agents": {"build": {"permissions": [
 
 
 def main(binary):
-    if not __debug__:
-        raise RuntimeError("The question fixture requires assertions")
     legacy = json.loads(LEGACY.read_bytes())
     stages = [
         ("N0", {}, 0, None),
