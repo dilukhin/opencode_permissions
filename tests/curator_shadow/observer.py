@@ -107,7 +107,6 @@ class Observer:
         self.pending.pop(key, None)
         self.delivered.pop(key, None)
         self.signals.discard(key)
-        self.suspended.discard(key)
         self.closed.add(key)
 
     def feed(self, event):
@@ -120,6 +119,8 @@ class Observer:
         if name in {"recipient_changed", "revoked", "expired"}:
             self.withdrawn.add(k)
             self.outcomes.pop(k, None)
+            self.recovered.discard(k)
+            self.suspended.discard(k)
             self.retire(k)
             return
         if k in self.withdrawn:
@@ -130,13 +131,30 @@ class Observer:
         if k in self.history and b != self.history[k]:
             self.conflicts.add(k)
             self.outcomes.pop(k, None)
+            self.recovered.discard(k)
+            self.suspended.discard(k)
             self.retire(k)
             return
         if k in self.conflicts:
             return
+        # A closed permission and a verified operation are different facts.
+        # Neither order of closure and a gap may erase the need for recovery.
+        if name in {"disconnect", "save_failed"}:
+            if k not in self.outcomes and k not in self.recovered:
+                self.suspended.add(k)
+                self.unknown.add(k)
+                self.delivered.pop(k, None)
+                self.signals.discard(k)
+            return
+        if name == "recovered":
+            if (k in self.suspended and k in self.eligible and k not in self.invalid
+                    and event.value == "verified"):
+                self.recovered.add(k)
+                self.suspended.discard(k)
+                self.unknown.discard(k)
+                self.retire(k)
+            return
         if name in {"closed", "shutdown"}:
-            if k in self.suspended:
-                self.invalid.add(k)
             self.retire(k)
             return
         if name == "result":
@@ -173,18 +191,9 @@ class Observer:
             if self.shadow and b.action == "directory" and k.kind == "permission":
                 self.reviews.add(k)
             return
-        if name in {"disconnect", "save_failed"}:
-            self.suspended.add(k)
-            self.unknown.add(k)
-            self.delivered.pop(k, None)
-            self.signals.discard(k)
-        elif k not in self.pending:
+        if k not in self.pending:
             return
-        elif name == "recovered" and k in self.suspended and event.value == "verified":
-            self.recovered.add(k)
-            self.unknown.discard(k)
-            self.retire(k)
-        elif name == "tick" and k in self.reviews and k not in self.suspended:
+        if name == "tick" and k in self.reviews and k not in self.suspended:
             if k in self.delivered or k in self.unknown:
                 return
             if not 0 <= event.elapsed_ms < 2000 or event.value == "error":

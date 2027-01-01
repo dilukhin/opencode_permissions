@@ -112,3 +112,30 @@ class ShadowTest(unittest.TestCase):
                         replace(e, name="result", value="verified")), True)
         self.assertEqual(state.outcomes, {e.key: "verified"})
         self.assertFalse(state.unknown or state.delivered)
+
+    def test_permission_closure_is_not_operation_completion(self):
+        start = Event("open", binding=Binding(action="shell", expected_hash="a"*64))
+        closed = replace(start, name="closed")
+        result = replace(start, name="result", steps=("file", "hash", "version"), digest="a"*64)
+        recovery = replace(start, name="recovered", value="verified")
+        for shadow in (False, True):
+            for reason in ("disconnect", "save_failed"):
+                gap = replace(start, name=reason)
+                for middle in ((gap, closed), (closed, gap)):
+                    events = (start, *middle, result)
+                    state = replay(events, shadow)
+                    self.assertFalse(state.outcomes or state.signals or state.delivered)
+                    self.assertEqual(state.unknown, {start.key})
+                    state = replay((*events, recovery, result), shadow)
+                    self.assertFalse(state.outcomes or state.unknown or state.suspended)
+                    self.assertEqual(state.recovered, {start.key})
+                state = replay((start, closed, result, gap, result), shadow)
+                self.assertEqual(state.outcomes, {start.key: "verified"})
+                self.assertFalse(state.unknown or state.suspended)
+
+    def test_withdrawal_after_recovery(self):
+        for reason in ("revoked", "expired", "recipient_changed"):
+            events = (Event("open"), Event("disconnect"), Event("recovered", value="verified"),
+                      Event(reason), Event("result", value="verified"))
+            state = replay(events, True)
+            self.assertFalse(state.outcomes or state.recovered or state.delivered)
