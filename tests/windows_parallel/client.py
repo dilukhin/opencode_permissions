@@ -189,11 +189,10 @@ def pipe_acl(server):
     """Только признаки DACL собственного канала. Строки SID не выходят в журнал."""
     import ctypes as c
     from ctypes import wintypes as w
-    adv = c.WinDLL("advapi32")
-    sd = c.c_void_p()
-    status = adv.GetSecurityInfo(w.HANDLE(server), 1, 4, None, None, None, None, c.byref(sd))
-    if status:
-        return [-status]
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    sd = c.create_string_buffer(8192)
+    if not adv.GetKernelObjectSecurity(w.HANDLE(server), 4, sd, len(sd), c.byref(w.DWORD())):
+        return [-c.get_last_error()]
     value = w.LPWSTR()
     try:
         require(adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -202,7 +201,6 @@ def pipe_acl(server):
     finally:
         if value:
             c.windll.kernel32.LocalFree(value)
-        c.windll.kernel32.LocalFree(sd)
 
 
 def pipe_check(mask, details, explicit=False):
@@ -257,10 +255,11 @@ def client():
         found = shutil.which("git.exe", path=os.environ["PATH"])
         details["git_found"] = int(bool(found) and Path(found).samefile(git))
         require(details["git_found"] == 1, 42)
+    git_root = WORK / "source" if os.getenv("PAIR_PLAIN") else WORK
     for label, args in (("python", [sys.executable, "-I", "-B", "-S", "-c", "print(42)"]),
-                        ("git", [git, "-c", "safe.directory=" + WORK.as_posix(), "status", "--short", "--branch"])):
+                        ("git", [git, "-c", "safe.directory=" + git_root.as_posix(), "status", "--short", "--branch"])):
         try:
-            p = subprocess.run(args, capture_output=True, timeout=12)
+            p = subprocess.run(args, cwd=git_root if label == "git" else WORK, capture_output=True, timeout=12)
             details[label] = int(p.returncode == 0 and
                                  (p.stdout.strip() == b"42" if label == "python" else
                                   b"fixture" in p.stdout and b"common.txt" in p.stdout))
@@ -297,7 +296,7 @@ def client():
         for label, flags in (("visible", 0), ("hidden", subprocess.CREATE_NO_WINDOW)):
             try:
                 result = subprocess.run([git, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
-                                        cwd=WORK, stdin=subprocess.DEVNULL, capture_output=True,
+                                        cwd=git_root, stdin=subprocess.DEVNULL, capture_output=True,
                                         creationflags=flags, timeout=10)
                 details[label] = result.returncode
                 details[label + "_ownership"] = int(b"dubious ownership" in result.stderr.lower())

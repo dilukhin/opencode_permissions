@@ -134,6 +134,25 @@ def sid_text(sid):
         local_free(C.cast(text, ptr))
 
 
+def verify_default_acl(token, expected):
+    # Проверяем фактический TokenDefaultDacl, а не только успех SetTokenInformation.
+    buf, length = C.create_string_buffer(8192), dword()
+    checked(token_info(token, 6, buf, len(buf), C.byref(length)))
+    acl = ptr.from_buffer(buf)
+    if not acl.value or C.c_ushort.from_address(acl.value + 4).value != 3:
+        raise ValueError("default_dacl")
+    get_ace = api(A, "GetAce", W.BOOL, ptr, dword, C.POINTER(ptr))
+    granted = set()
+    for i in range(3):
+        ace = ptr()
+        checked(get_ace(acl, i, C.byref(ace)))
+        if C.c_ushort.from_address(ace.value).value or dword.from_address(ace.value + 4).value != 0x10000000:
+            raise ValueError("default_ace")
+        granted.add(sid_text(ptr(ace.value + 8)))
+    if granted != {"S-1-5-18", current_sid(), expected}:
+        raise ValueError("default_sids")
+
+
 def verify(process, mode, expected):
     token = handle()
     checked(open_process_token(process, 8, C.byref(token)))
@@ -149,6 +168,8 @@ def verify(process, mode, expected):
             if sid_text(ptr.from_buffer(buf)) != expected:
                 raise ValueError("package")
         if mode == "restricted":
+            if SINGLE:
+                verify_default_acl(token, expected)
             checked(token_info(token, 11, buf, len(buf), C.byref(length)))
             count = dword.from_buffer(buf).value
             if count != 5 or expected not in {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}:
@@ -207,6 +228,8 @@ def environment(key):
                GIT_CONFIG_GLOBAL=ROOT / "tools/gitconfig", GIT_OPTIONAL_LOCKS="0",
                AGENT_TOOLCHAIN_DATA_DIR=data / "toolchain")
     if SINGLE:
+        if PLAIN:
+            env["PAIR_PLAIN"] = "1"
         env["PAIR_SINGLE"] = "1"
         env["PAIR_SID"] = IDS[key]
         env["PAIR_SERVICE"] = current_sid()
@@ -393,7 +416,7 @@ def observe(key, job):
             release(process)
     if found < 1 or SINGLE and found != 1:
         raise ValueError("image")
-    emit(slot=key, opencode=found, processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
+    emit(slot=key, opencode=found, token_dacl=SINGLE and MODE == "restricted", processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
     return active
 
 
@@ -463,6 +486,10 @@ def roots_ok(paths):
 
 def test(keys):
     projects = sorted({ROOT / PROJECTS[k] for k in keys})
+    if PLAIN:
+        if not SINGLE or keys != ("one",) or (projects[0] / ".git").exists():
+            raise ValueError("plain")
+        projects = [projects[0] / "source"]
     if not roots_ok(projects):
         raise ValueError("roots")
     procs = {}
@@ -510,6 +537,14 @@ def test(keys):
             if not live and not diagnostic:
                 return False
             ok = live
+            if SINGLE and live:
+                # После инициализации проекта ещё могут завершаться короткие процессы Git.
+                # Не принимаем неполный снимок или исчезнувший сервер.
+                deadline = time.monotonic() + 8
+                while stats(procs["one"][1])["active"] != 2:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError()
+                    time.sleep(.1)
             active = {k: observe(k, job) if live else [] for k, (_, job) in procs.items()}
             if len(keys) == 2:
                 for k, other in zip(keys, reversed(keys)):
@@ -556,6 +591,9 @@ if __name__ == "__main__":
         if not current_sid().startswith("S-1-5-80-") or not os.getenv("PAIR_TEST", "").startswith("PairTest"):
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
+        PLAIN = MODE == "restricted_plain_git"
+        if PLAIN:
+            MODE = "restricted_server_git"
         GIT_PATH = MODE in ("control_server_git", "restricted_server_git")
         if GIT_PATH:
             MODE = MODE.removesuffix("_git")

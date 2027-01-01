@@ -103,6 +103,9 @@ def setup(root, account, name, mode, suite):
         dest = root / project
         dest.mkdir()
         access(dest, [k for k, p in SLOTS.items() if p == project], True)
+        if mode == "restricted_plain_git" and project == "solo":
+            dest = dest / "source"
+            dest.mkdir()
         (dest / "common.txt").write_bytes(b"fixture")
         run(shutil.which("git.exe"), "init", "-q", "--initial-branch=fixture", str(dest))
     for k, project in SLOTS.items():
@@ -118,7 +121,7 @@ def setup(root, account, name, mode, suite):
         for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
                      "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
             (data / item).mkdir(parents=True)
-        if mode.removesuffix("_git") in ("control_server", "restricted_server"):
+        if mode.removesuffix("_git") in ("control_server", "restricted_server", "restricted_plain"):
             (data / "server-temp").mkdir()
             (data / "plain").mkdir()
             if suite == "legacy":
@@ -211,6 +214,12 @@ def single_result(events, mode):
     row = rows[0]
     observation = row.get("session_probe", {})
     tools = row.get("tools", {})
+    plain = mode == "restricted_plain_git"
+    expected = dict(saved=200, plain=200, repo=200, plain_deleted=200,
+                    repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
+    if plain:
+        expected.update(repo_saved=500, repo=500, repo_deleted=None)
+    restricted = mode.startswith("restricted")
     complete = (events[0].get("mode") == mode.split("_")[0] and events[0]["private_server"]
                 and events[0]["git_on_path"] and events[0]["overlap_refused"]
                 and any(e.get("startup") == ["one"] and e.get("native_overlap") for e in events)
@@ -222,10 +231,13 @@ def single_result(events, mode):
                 and all(tools.get(name) == 1 for name in ("git_found", "tty", "python", "git", "own"))
                 and tools.get("owner") == tools.get("exe_write") == 0
                 and row.get("native") == dict(read=1, handles=1, stop=1, dacl=1)
-                and observation == dict(saved=200, plain=200, repo=200, plain_deleted=200,
-                                        repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
+                and observation == expected
+                and all(e.get("token_dacl") is restricted for e in events if "opencode" in e)
+                and tools.get("own_repo") == 0 and tools.get("own_root") == 1
+                and tools.get("pipe") == tools.get("pipe_dac") == (5 if restricted else 0)
+                and tools.get("pipe_private") == 0 and tools.get("explicit_acl") == [1, 1]
                 and events[-1].get("functional") is True and events[-1].get("finished") is True)
-    print("MEASURE", json.dumps(dict(single=complete, deployment=False, mode=mode)), flush=True)
+    print("MEASURE", json.dumps(dict(single=complete, git_session=observation.get("repo"), deployment=False, mode=mode)), flush=True)
     return complete
 
 
@@ -235,7 +247,10 @@ def main(mode, suite):
         raise SystemExit(2)
     if suite == "legacy" and os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
         raise SystemExit(2)
-    if mode not in ("restricted_server_git", "control_server_git") and (
+    if mode == "restricted_plain_git":
+        if suite != "single":
+            raise SystemExit(2)
+    elif mode not in ("restricted_server_git", "control_server_git") and (
             suite == "single" or mode not in ("control", "container", "restricted", "restricted_log",
                                                "restricted_server", "control_server")):
         raise SystemExit(2)

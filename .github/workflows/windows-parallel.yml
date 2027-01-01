@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: ${{ fromJSON(inputs.legacy && '["control","restricted","container","restricted_log","control_server","restricted_server","control_server_git","restricted_server_git"]' || '["control_server_git","restricted_server_git"]') }}
+        mode: ${{ fromJSON(inputs.legacy && '["control","restricted","container","restricted_log","control_server","restricted_server","control_server_git","restricted_server_git"]' || '["control_server_git","restricted_server_git","restricted_plain_git"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
