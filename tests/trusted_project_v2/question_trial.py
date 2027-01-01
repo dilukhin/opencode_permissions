@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -13,6 +14,9 @@ from urllib.parse import urlencode
 
 from runtime import LEGACY, isolated_env, private_server
 from run_opencode_v2_permissions import wait_for_agent
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools.permission_observation import TrialKey, TrialObservation, compare_trials
 
 
 VERSION = "2.4.6"
@@ -150,7 +154,7 @@ def selected_answers(form, selections):
     return answer
 
 
-def observe(api, project, asks_per_call, batches, answers, selections, *, timeout=45):
+def observe(api, project, asks_per_call, batches, answers, selections, *, timeout=45, counter=None):
     session, route = create_session(api, project)
     saved = "/api/permission/saved?" + urlencode({"location[directory]": str(project)})
     assert api(saved)["data"] == [], "Fresh project has saved approvals"
@@ -160,6 +164,8 @@ def observe(api, project, asks_per_call, batches, answers, selections, *, timeou
     forms = 0
     permission_source = None
     form_sources = []
+    request_ids = set()
+    form_ids = set()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         pending = api(route + "/permission")["data"]
@@ -181,7 +187,13 @@ def observe(api, project, asks_per_call, batches, answers, selections, *, timeou
             assert request["sessionID"] == session and request["action"] == "question"
             assert request["resources"] == ["*"] and not request.get("save")
             assert request["source"] == {"type": "tool", **source}, "Wrong permission source"
+            assert request["id"] and request["id"] not in request_ids, "Repeated permission ID"
+            request_ids.add(request["id"])
+            if counter is not None:
+                counter.event("asked", asks, time.monotonic_ns() // 1_000_000)
             api(f"{route}/permission/{request['id']}/reply", {"decision": "once"})
+            if counter is not None:
+                counter.event("replied", asks, time.monotonic_ns() // 1_000_000)
             asks += 1
             permission_source = source
         if open_forms:
@@ -190,6 +202,10 @@ def observe(api, project, asks_per_call, batches, answers, selections, *, timeou
             form = open_forms[0]
             assert form_matches(form, session, source, batch), "Wrong form owner, source or fields"
             assert permission_source is None or permission_source == source
+            assert form["id"] and form["id"] not in form_ids, "Repeated form ID"
+            form_ids.add(form["id"])
+            if counter is not None:
+                counter.form(forms, len(form["fields"]), time.monotonic_ns() // 1_000_000)
             candidate = selected_answers(form, selections[forms])
             assert candidate == answers[forms], "Answer does not match the scenario reference"
             api(f"{route}/form/{form['id']}/reply", {"answer": candidate})
@@ -254,6 +270,8 @@ ALLOW_QUESTION = {"agents": {"build": {"permissions": [
 
 
 def main(binary):
+    if not __debug__:
+        raise RuntimeError("The question fixture requires assertions")
     legacy = json.loads(LEGACY.read_bytes())
     stages = [
         ("N0", {}, 0, None),
@@ -266,18 +284,53 @@ def main(binary):
         ("single", [[question] for question in QUESTIONS], [{"q0": answer} for answer in ANSWERS.values()],
          [(selected,) for selected in SELECTIONS]),
     ]
+    pairs = {}
     for stage, baseline, asks_per_call, project_config in stages:
         for workload, batches, answers, selections in workloads:
             with question_model(batches, answers) as (provider, rounds), fixture(
                 binary, baseline, provider, "legacy" if stage in ("N2", "N3") else "clean", project_config
             ) as (api, project, _):
                 for phase in ("first", "repeat"):
-                    asks, forms, _ = observe(api, project, asks_per_call, batches, answers, selections)
-                    assert rounds == ["tool_calls"] * len(batches) + ["stop"]
+                    key = TrialKey("question-v1", workload, phase,
+                                   (VERSION, sys.platform, "private-server", "build", "fixture", "no-saved"),
+                                   tuple(map(len, batches)))
+                    counter = TrialObservation(key)
+                    try:
+                        asks, forms, _ = observe(api, project, asks_per_call, batches, answers, selections,
+                                                 counter=counter)
+                        assert rounds == ["tool_calls"] * len(batches) + ["stop"]
+                    except (AssertionError, TimeoutError) as error:
+                        print(json.dumps({"case": stage, "workload": workload, "phase": phase,
+                                          "verdict": "FAIL" if isinstance(error, AssertionError) else "INCONCLUSIVE",
+                                          **counter.result()}), flush=True)
+                        raise
                     rounds.clear()
+                    counter.finish(complete=True, verified=True, answers_verified=sum(map(len, answers)),
+                                   requests_seen=asks)
+                    result = counter.result()
+                    assert result["complete"] and result["verified"] and result["forms"] == forms
                     print(json.dumps({"case": stage, "workload": workload, "phase": phase, "version": VERSION,
-                                      "technical_asks": asks, "forms": forms, "answers_verified": 3,
+                                      **result, "technical_asks": asks,
                                       "continued": True, "saved_approvals": 0, "visible_ui_prompts": None}), flush=True)
+                    if stage in ("N2", "N3"):
+                        pair = pairs.setdefault((workload, phase), {})
+                        if stage in pair:
+                            raise ValueError("Duplicate question trial")
+                        pair[stage] = counter
+
+    for workload, *_ in workloads:
+        for phase in ("first", "repeat"):
+            pair = pairs.get((workload, phase), {})
+            comparison = compare_trials(pair.get("N2"), pair.get("N3"))
+            print(json.dumps({"comparison": "N2->N3", "suite": "question-v1", "workload": workload,
+                              "phase": phase, "version": VERSION, "platform": sys.platform,
+                              **comparison, **{stage: trial.result() for stage, trial in pair.items()}}), flush=True)
+            if comparison["verdict"] != "PASS":
+                raise AssertionError("Incomplete or invalid question pair")
+            left, right = pair["N2"].result(), pair["N3"].result()
+            print(f"N2->N3 {VERSION}/{sys.platform} {workload}/{phase}: PASS "
+                  f"API {left['asked']}->{right['asked']}, forms/items {right['forms']}/{right['items']}, "
+                  f"verified {right['answers_verified']}, UI/human/wait unknown", file=sys.stderr)
 
 
 if __name__ == "__main__":

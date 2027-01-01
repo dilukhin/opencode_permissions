@@ -2,8 +2,9 @@
 
 import json
 import unittest
+from dataclasses import replace
 
-from tools.permission_observation import Observation, compare
+from tools.permission_observation import Observation, TrialKey, TrialObservation, compare, compare_trials
 
 
 class ObservationTests(unittest.TestCase):
@@ -66,3 +67,96 @@ class ObservationTests(unittest.TestCase):
         for left, right in [({}, {}), ({1: "ask"}, {2: "ask"}), ({1: "?"}, {1: "ask"})]:
             with self.assertRaises(ValueError):
                 compare(left, right)
+
+
+class TrialTests(unittest.TestCase):
+    key = TrialKey("question-v1", "grouped", "first", ("2.4.6", "private"), (3,))
+
+    def trial(self, count=0, *, key=None, ui=False, complete=True, verified=True, answers=3):
+        trial = TrialObservation(key or self.key, ui=ui)
+        if ui and count:
+            trial.event("blocked", 0, 0)
+        for i in range(count):
+            trial.event("asked", i, 1)
+            if ui:
+                trial.event("shown", i, 1)
+                trial.event("shown", i, 1)
+            trial.event("replied", i, 1)
+        if ui and count:
+            trial.event("resumed", 0, 4)
+        trial.form(0, 3, 5)
+        trial.finish(complete=complete, verified=verified, answers_verified=answers, requests_seen=count)
+        return trial
+
+    def assert_no_gain(self, left, right, verdict="INCONCLUSIVE"):
+        result = compare_trials(left, right)
+        self.assertEqual(result["verdict"], verdict)
+        for field in ("asked_delta", "ui_cards_delta", "ui_reduction_pct"):
+            self.assertIsNone(result[field])
+
+    def test_api_comparison_without_ui_or_identifiers(self):
+        before, after = self.trial(1), self.trial()
+        comparison = compare_trials(before, after)
+        self.assertEqual(comparison["verdict"], "PASS")
+        self.assertEqual(comparison["asked_delta"], 1)
+        self.assertIsNone(comparison["ui_reduction_pct"])
+        self.assertIsNone(comparison["ui_cards_delta"])
+        for trial in (before, after):
+            result = trial.result()
+            self.assertEqual((result["forms"], result["items"], result["answers_verified"]), (1, 3, 3))
+            for field in ("ui_cards", "human", "interruptions", "wait_ms"):
+                self.assertIsNone(result[field])
+            self.assertNotIn("private", json.dumps([result, comparison]))
+
+    def test_unknown_pair_and_different_inputs(self):
+        before = self.trial(1)
+        self.assert_no_gain(before, None)
+        self.assert_no_gain(None, before)
+        self.assert_no_gain(before, before)
+        for change in (dict(suite="v2"), dict(case="single"), dict(phase="repeat"),
+                       dict(environment=("2.4.2", "private"))):
+            with self.subTest(change=change):
+                self.assert_no_gain(before, self.trial(key=replace(self.key, **change)))
+
+    def test_zero_baseline_and_automatic_replies(self):
+        zero, three = self.trial(ui=True), self.trial(3, ui=True)
+        result = compare_trials(zero, three)
+        self.assertEqual(result["ui_cards_delta"], -3)
+        self.assertIsNone(result["ui_reduction_pct"])
+        self.assertEqual(compare_trials(three, zero)["ui_reduction_pct"], 100)
+        self.assertEqual(three.result()["interruptions"], 1)
+        self.assertEqual(three.result()["wait_ms"], 4)
+        self.assertEqual(sum(three.result()["human"].values()), 0)
+
+    def test_incomplete_stream_and_unclosed_wait(self):
+        self.assert_no_gain(self.trial(1), self.trial(complete=False))
+        self.assert_no_gain(self.trial(1), TrialObservation(self.key))
+        for event in ("blocked", "asked", "lost_request", "lost_form"):
+            with self.subTest(event=event):
+                trial = TrialObservation(self.key, ui=True)
+                if event in ("blocked", "asked"):
+                    trial.event(event, 0, 1)
+                if event != "lost_form":
+                    trial.form(0, 3, 2)
+                trial.finish(complete=True, verified=True, answers_verified=3,
+                             requests_seen=int(event in ("asked", "lost_request")))
+                self.assert_no_gain(self.trial(1, ui=True), trial)
+
+    def test_duplicate_event_or_gap_is_not_a_new_interaction(self):
+        for kind in ("asked", "replied"):
+            trial = TrialObservation(self.key)
+            trial.event("asked", 0, 1)
+            if kind == "replied":
+                trial.event("replied", 0, 2)
+            with self.assertRaises(ValueError):
+                trial.event(kind, 0, 3)
+        trial = TrialObservation(self.key)
+        trial.form(0, 3, 1)
+        for number in (0, 2):
+            with self.assertRaises(ValueError):
+                trial.form(number, 3, 2)
+
+    def test_zero_requests_cannot_hide_a_wrong_result(self):
+        self.assert_no_gain(self.trial(1), self.trial(verified=False), "FAIL")
+        self.assert_no_gain(self.trial(1), self.trial(answers=2), "FAIL")
+        self.assert_no_gain(self.trial(1, verified=False), self.trial(), "FAIL")
