@@ -64,6 +64,13 @@ def fixture(parent, env, *, plain=False, repository="repo"):
     else:
         raise AssertionError("Выдан неполный результат")
     git(target, "update-ref", "refs/remotes/origin/main", old)
+    # Независимый положительный контроль в той же учебной копии. Без сети и оболочки.
+    control = dict(env, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0")
+    for args, values in ((["--verify", old + "^{commit}"], [old]), (["HEAD", "origin/main"], [head, old])):
+        output = subprocess.check_output(
+            [str(reader.executable()), "--no-optional-locks", "-C", repository, "rev-parse", *args],
+            cwd=parent, env=control, stdin=subprocess.DEVNULL, timeout=15)
+        require(output.decode("ascii").splitlines() == values)
     return state, head, old
 
 
@@ -246,7 +253,7 @@ def package_trial(package, plugin, parent, binding, *, route=False):
     python = Path(sys.executable).resolve(strict=True)
     source = HERE / "revision_reader.py"
     dependency = Path(reader.__file__).resolve(strict=True)
-    spec = {"route": route, "launchLog": str(package / "launches"),
+    spec = {"route": route, "blockLog": str(package / "blocks"), "launchLog": str(package / "launches"),
             "dependency": str(dependency), "dependencyDigest": hashlib.sha256(dependency.read_bytes()).hexdigest(),
             "root": str(parent), "python": str(python), "reader": str(source), "binding": binding,
             "pythonDigest": hashlib.sha256(python.read_bytes()).hexdigest(),
@@ -268,6 +275,8 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
             package_trial(package, plugin, parent, binding, route=route)
         shutil.copyfile(HERE / "revision_policy.mjs", package / "revision_policy.mjs")
         subprocess.run(["node", "revision_policy.mjs"], cwd=package, env=env, check=True, timeout=30)
+        blocks = package / "blocks"
+        blocks.write_bytes(b"")
         launches = package / "launches"
         launches.write_bytes(b"")  # Не учитываем имитацию запусков в revision_policy.
         config = Path(env["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
@@ -307,11 +316,15 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
             return stamp, questions
 
         def check(request, values=None, reject=None, *, once=None):
+            previous = blocks.read_bytes()
             if route:
                 command = commands(request.get("oid", old), repository)[request["mode"] == "refs"]
                 result, pending = invoke(api, parent, "shell", {"command": command}, reject=reject, once=once)
             else:
                 result, pending = invoke(api, parent, "git_revision", request, reject=reject, once=once)
+            blocked = shell == "deny" and (tool == "allow" or once is not None)
+            marker = (request["mode"] + "\n").encode() if blocked else b""
+            require(blocks.read_bytes() == previous + marker)
             if once is not None:
                 require(all(save == [] for _, _, save in pending))
             if values is None:
@@ -369,6 +382,7 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
                     check({"mode": "verify", "oid": unknown})
                     _change(state, "add", str(parent / repository), ["git_read"])
                 else:
+                    marker_start = blocks.stat().st_size
                     before = launches.stat().st_size
                     stamp = layers(api)
                     once_count = 0
@@ -388,6 +402,7 @@ def exercise_revisions(binary, plugin, provider, ready, *, plain=False, route=Fa
                     if once_count:
                         print(json.dumps({"routed": route, "shell": shell, "revision_once": once_count,
                                           "shell_rejections": once_count if shell == "ask" else 0,
+                                          "shell_blocks": len(blocks.read_bytes()[marker_start:].splitlines()),
                                           "reader_launches": 0, "saved_unchanged": True}), flush=True)
                 print(json.dumps({"revision_modes": 2, "routed": route, "tool": tool, "shell": shell,
                                   "ui_prompts": None, "deployment_authorized": False}), flush=True)
