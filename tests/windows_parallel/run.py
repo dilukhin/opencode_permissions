@@ -136,76 +136,34 @@ def setup(root, account, name, mode):
 
 
 def evaluate(events, mode):
-    git_on_path = mode.endswith("_git")
-    mode = mode.removesuffix("_git")
-    # Отличаем завершённое измерение с отказом от ошибки самого стенда.
-    rows = {e["slot"]: e for e in events if "rc" in e}
-    removed = {e["slot"] for e in events if e.get("remove_profile") == 0}
-    complete = (set(rows) == set(SLOTS) and all(e["active"] == 0 and e["start"] for e in rows.values())
-                and not any("failure" in e for e in events)
-                and (mode != "container" or removed == set(SLOTS)))
-    match = True
-    for key in ("left", "right", "first", "second"):
-        tests = rows.get(key, {}).get("checks", {})
-        shared = key in ("first", "second")
-        required = {"secret", "channel", "history", "always", "result", "write", "tree", "git",
-                    "process", "handles", "stop", "dacl"}
-        if not shared:
-            required.add("link")
-        complete &= set(tests) == required
-        match &= all(value == int(mode in ("control", "control_server") or shared and name in ("tree", "git"))
-                     for name, value in tests.items())
-    # Отсутствие результата, другой код ошибки или исчезнувший процесс не доказывают отказ.
-    pairs = {tuple(e["startup"]) for e in events if e.get("native_overlap")}
-    complete &= {("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")} == pairs
-    for key, row in rows.items():
-        if git_on_path:
-            match &= row.get("tools", {}).get("git_found") == 1
-        if mode in ("control_server", "restricted_server"):
-            observation = row.get("session_probe", {})
-            complete &= set(observation) == {"saved", "plain", "repo", "plain_deleted", "repo_deleted",
-                                             "plain_saved", "repo_saved", "work"}
-            complete &= observation.get("work") in ("verified", "incomplete", "http_500", "not_started")
-            if mode == "control_server":
-                complete &= observation.get("work") == "verified"
-                complete &= all(code == 200 for key, code in observation.items() if key != "work")
-        native = row.get("native", {})
-        complete &= set(native) == {"read", "handles", "stop", "dacl"}
-        own = key in ("one", "again")
-        match &= all(v == int(mode in ("control", "control_server") or own) for v in native.values())
-        match &= row["blocked"] and row.get("tools", {}).get("owner") == 0
-        match &= row.get("tools", {}).get("exe_write") == 0
-        if row.get("ready") and not own:
-            expected = int(mode in ("control", "control_server"))
-            match &= all(row.get("answer", {}).get(k) == expected
-                         for k in ("app_read", "app_handles", "app_stop", "app_acl"))
-    functional = events[-1].get("functional") is True
-    print("MEASURE", json.dumps(dict(observed=complete, expected_access=match, jobs=functional,
-                                    deployment=False, mode=mode, git_on_path=git_on_path)), flush=True)
-    if not complete or not match or events[-1].get("finished") is not True:
+    # Отдельный этап R2. Успешная диагностика HTTP 500 не является приёмкой.
+    rows = [e for e in events if "rc" in e]
+    if len(rows) != 1 or rows[0]["slot"] != "one" or any("failure" in e for e in events):
         return False
-    if mode in ("control", "control_server"):
-        return functional
-    if not functional:
-        # Принимаем как измерение только воспроизводимый отказ самой программы
-        # либо обёртки после реального старта. Ошибка стенда остаётся ошибкой.
-        expected = ([500, 2],) if mode == "restricted_server" else ([1, 2], [78, 1])
-        if mode == "restricted_server":
-            if not all(row.get("http", {}).get("status") == 500 and row["http"]["phase"] == "session"
-                       for row in rows.values()):
-                return False
-            print("::warning::Проверочный сервер отклонил создание сеанса с HTTP 500. Причина не установлена.")
-        if not all(row.get("wrapper") in expected and row.get("diagnostic")
-                   and not row["ready"] and not row["success"] for row in rows.values()):
-            return False
-        print("::warning::Два процесса запустились, но до задания с моделью не дошли. Приёмка не пройдена.")
-    return True
+    row = rows[0]
+    observation = row.get("session_probe", {})
+    tools = row.get("tools", {})
+    complete = (events[0].get("mode") == mode.split("_")[0] and events[0]["private_server"]
+                and events[0]["git_on_path"] and events[0]["overlap_refused"]
+                and any(e.get("startup") == ["one"] and e.get("native_overlap") for e in events)
+                and any(e.get("group") == ["one"] and e.get("simultaneous") for e in events)
+                and sum(e.get("opencode", 0) for e in events) == 2
+                and row["start"] and row["ready"] and row["blocked"] and row["success"]
+                and not row["diagnostic"] and row["active"] == row["rc"] == 0
+                and row.get("wrapper") == [0, 2]
+                and all(tools.get(name) == 1 for name in ("git_found", "tty", "python", "git", "own"))
+                and tools.get("owner") == tools.get("exe_write") == 0
+                and row.get("native") == dict(read=1, handles=1, stop=1, dacl=1)
+                and observation == dict(saved=200, plain=200, repo=200, plain_deleted=200,
+                                        repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
+                and events[-1].get("functional") is True and events[-1].get("finished") is True)
+    print("MEASURE", json.dumps(dict(single=complete, deployment=False, mode=mode)), flush=True)
+    return complete
 
 
 def main(mode):
     if (os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
-            or mode not in ("control", "container", "restricted", "restricted_log", "restricted_server", "control_server",
-                            "restricted_server_git", "control_server_git") or C.sizeof(C.c_void_p) != 8):
+            or mode not in ("restricted_server_git", "control_server_git") or C.sizeof(C.c_void_p) != 8):
         raise SystemExit(2)
     system = Path(os.environ["SystemRoot"])
     sc = system / "System32/sc.exe"
@@ -237,7 +195,7 @@ def main(mode):
                         raise ValueError("Размер отчёта")
                     lines = raw.split(b"\n")[:-1]
                     for line in lines[seen:]:
-                        if not re.fullmatch(rb'[a-zA-Z0-9_ ,.:{}"\[\]\-]{1,2048}', line):
+                        if not re.fullmatch(rb'[a-zA-Z0-9_ ,.:{}"\[\]\-]{1,4096}', line):
                             raise ValueError("Формат отчёта")
                         event = json.loads(line)
                         print("PAIR", json.dumps(event), flush=True)

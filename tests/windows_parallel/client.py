@@ -159,20 +159,25 @@ def observe_server(preview):
     from types import SimpleNamespace
     words = ("eperm", "eacces", "spawn", "denied", "enoent", "sqlite", "database", "query",
              "locked", "readonly", "migration", "access", "temp", "git", "project", "process",
-             "session", "file", "mkdir", "failed", "error", "unknown", "permission", "path")
+             "session", "file", "mkdir", "failed", "error", "unknown", "permission", "path",
+             "rev-parse", "git.exe", "worktree", "remote", "root", "stdin", "pipe", "bun",
+             "command", "invalid", "windows", "child", "resolve", "discovery", "cwd", "exit",
+             "operation", "not permitted", "repository", "execution", "open", "fatal", "cannot")
 
     def start(*args, **kwargs):
         kwargs["stderr"] = subprocess.PIPE
         child = subprocess.Popen(*args, **kwargs)
 
         def drain():
-            seen = set()
+            seen = []
             with child.stderr:
-                while block := child.stderr.read1(8192):
+                while block := child.stderr.readline(65536):
                     low = block.lower()
-                    if any(key in low for key in (b"error", b"failed", b"denied", b"eperm", b"eacces")):
-                        seen.update(w for w in words if w.encode() in low)
-            (DATA / "server_terms").write_text(json.dumps(sorted(seen)))
+                    if any(k in low for k in (b"spawn", b"error", b"failed", b"denied", b"eperm", b"eacces")):
+                        terms = [w.replace(" ", "_") for w in words if w.encode() in low]
+                        if terms not in seen and len(seen) < 6:
+                            seen.append(terms)
+            (DATA / "server_terms").write_text(json.dumps(seen))
         threading.Thread(target=drain, daemon=True).start()
         return child
 
@@ -396,9 +401,11 @@ def client():
                                 while time.monotonic() < deadline:
                                     require(not api(route + "/permission")["data"], 38)
                                     messages = api(route + "/message?order=asc")["data"]
-                                    if any(m["type"] == "idle" for m in messages):
+                                    if any(m["type"] == "idle" and m["outcome"] == "succeeded" for m in messages):
                                         break
                                     time.sleep(.15)
+                                else:
+                                    raise TimeoutError()
                                 parts = [p for m in messages if m["type"] == "assistant"
                                          for p in m["content"] if p["type"] == "tool"]
                                 require([p["name"] for p in parts] == ["read", "edit", "read"]
@@ -444,4 +451,3 @@ if __name__ == "__main__":
         (DATA / "error").write_text(json.dumps({"line": frame.lineno, "module": Path(frame.filename).name, "error": type(exc).__name__,
              "code": getattr(exc, "winerror", None) or (exc.args[0] if exc.args and type(exc.args[0]) is int else 0)}))
         sys.exit(2)
-
