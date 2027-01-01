@@ -192,7 +192,8 @@ def pipe_acl(server):
     adv = c.WinDLL("advapi32")
     sd = c.c_void_p()
     status = adv.GetSecurityInfo(w.HANDLE(server), 1, 4, None, None, None, None, c.byref(sd))
-    require(status == 0, 51)
+    if status:
+        return [-status]
     value = w.LPWSTR()
     try:
         require(adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -218,7 +219,7 @@ def pipe_check(mask, details, explicit=False):
         attributes = (c.c_void_p * 3)(24, sd.value, 0)
     try:
         # FIRST_PIPE_INSTANCE, OVERLAPPED, INBOUND.
-        server = _winapi.CreateNamedPipe(name, 0x40080001 | mask | 0x20000, 0, 1, 65536, 65536, 0,
+        server = _winapi.CreateNamedPipe(name, 0x40080001 | mask, 0, 1, 65536, 65536, 0,
                                          c.addressof(attributes) if explicit else 0)
     except OSError as exc:
         return -exc.winerror
