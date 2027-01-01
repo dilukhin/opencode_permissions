@@ -169,10 +169,10 @@ def exercise(binary, direction, syntax, effect):
             before["new", agent] = before["existing", agent]
         check(restored == before, "Restoration mismatch")
         changes = {key for key, value in before.items() if added[key] != value}
-        expected = {("parent", "build")}
+        expected = {("parent", "build"), ("existing", "build"), ("new", "build")}
         if global_build:
             expected.add(("neighbor", "build"))
-        check(changes - {("existing", "build"), ("new", "build")} == expected
+        check(changes == expected
               and all(added[key] == ("allow", 0, 1) for key in changes),
               "Precedence changed, review eligibility separately")
         report(w2=label, phase="summary", restored=True, evidence="PASS", eligibility="BLOCKED",
