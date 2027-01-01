@@ -171,6 +171,29 @@ def controls(task):
     rejects("wrong_source", lambda: question(request, "other", source, HASH_CHECK))
     for extra in ({"save": ["*"]}, {"resources": list(HASH_PARTS[:1])}):
         rejects("wrong_resources", lambda: question({**request, **extra}, "s", source, HASH_CHECK))
+    # Одинаковые восемь непрозрачных ресурсов ничего не говорят об эталоне.
+    # Их намеренно не передаём функции проверки результата.
+    opaque = {**request, "resources": [f"resource-{i}" for i in range(8)]}
+    mismatch = replace(task, number=2, expected="0" * 64)
+    for bound, expected in ((task, ("file", "match", "verified")),
+                            (mismatch, ("file", "mismatch", "skipped"))):
+        starts = []
+
+        def fake(command):
+            starts.append(command)
+            return {PATH_CHECK: "True", HASH_CHECK: DIGEST, VERSION: "fixture"}[command], 1
+
+        rejects("wrong_resources", lambda: question(opaque, "s", source, HASH_CHECK))
+        rejects("wrong_task", lambda: diagnostic(bound, replace(bound, expected=(
+            DIGEST if bound == mismatch else mismatch.expected)), fake, "fixture"))
+        check(not starts, "unexpected_start")
+        result, _ = diagnostic(bound, bound, fake, "fixture")
+        required = [PATH_CHECK, HASH_CHECK] + ([VERSION] if bound == task else [])
+        check(result == expected and starts == required, "wrong_control_result")
+    for step, value, reason in ((PATH_CHECK, "False", "wrong_type"), (HASH_CHECK, "", "wrong_digest"),
+                                (HASH_CHECK, "0" * 64, "wrong_digest"), (VERSION, "", "wrong_version")):
+        values = {PATH_CHECK: "True", HASH_CHECK: DIGEST, VERSION: "fixture", step: value}
+        rejects(reason, lambda: diagnostic(task, task, lambda cmd: (values[cmd], 1), "fixture"))
     return cases
 
 
@@ -184,6 +207,8 @@ def exercise_reading(binary, provider):
         env = isolated_env(base / "home")
         env["NO_COLOR"] = "1"
         git = Path(r"C:\Program Files\Git\cmd\git.exe")
+        # На Windows runner из Bash первым может оказаться bin вместо cmd.
+        env["PATH"] = str(git.parent) + ";" + env["PATH"]
         check(Path(shutil.which("git", path=env["PATH"])).samefile(git), "unknown_git")
         version = subprocess.check_output([str(git), "--version"], env=env, cwd=project, timeout=10,
                                           stdin=subprocess.DEVNULL, text=True).strip()
