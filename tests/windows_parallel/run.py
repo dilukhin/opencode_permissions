@@ -215,29 +215,47 @@ def single_result(events, mode):
     observation = row.get("session_probe", {})
     tools = row.get("tools", {})
     plain = mode == "restricted_plain_git"
-    expected = dict(saved=200, plain=200, repo=200, plain_deleted=200,
-                    repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
-    if plain:
-        expected.update(repo_saved=500, repo=500, repo_deleted=None)
     restricted = mode.startswith("restricted")
+    sessions = dict(saved=200, plain=200, repo=200, plain_deleted=200,
+                    repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
+    git_session = (observation.get("repo_saved") == observation.get("repo") ==
+                   observation.get("repo_deleted") == 200)
+    plain_task = (observation.get("plain_saved") == observation.get("plain") ==
+                  observation.get("plain_deleted") == 200 and observation.get("work") == "verified")
+    git_error = any({"eperm", "spawn", "git.exe", "session"}.issubset(line)
+                    for line in row.get("server_terms", []))
+    if plain:
+        # Отдельная отрицательная проба в соседнем Git. Её исход не подтверждает
+        # работоспособность основного сценария Git и не меняет его вердикт.
+        sessions.update(repo_saved=500, repo=500, repo_deleted=None)
+    pipe_evidence = (tools.get("default_acl") == [1, 0] and tools.get("explicit_acl") == [1, 1]
+                     and tools.get("pipe") == tools.get("pipe_dac") == (5 if restricted else 0)
+                     and tools.get("pipe_private") == 0)
+    diagnosis = (restricted and pipe_evidence and git_error and plain_task
+                 and observation.get("repo_saved") == observation.get("repo") == 500
+                 and observation.get("repo_deleted") is None
+                 and tools.get("own_repo") == 0 and tools.get("own_root") == 1)
     complete = (events[0].get("mode") == mode.split("_")[0] and events[0]["private_server"]
                 and events[0]["git_on_path"] and events[0]["overlap_refused"]
                 and any(e.get("startup") == ["one"] and e.get("native_overlap") for e in events)
                 and any(e.get("group") == ["one"] and e.get("simultaneous") for e in events)
-                and sum(e.get("opencode", 0) for e in events) == 2
+                and [e["opencode"] for e in events if "opencode" in e] == [1, 1]
                 and row["start"] and row["ready"] and row["blocked"] and row["success"]
                 and not row["diagnostic"] and row["active"] == row["rc"] == 0
                 and row.get("wrapper") == [0, 2]
                 and all(tools.get(name) == 1 for name in ("git_found", "tty", "python", "git", "own"))
                 and tools.get("owner") == tools.get("exe_write") == 0
                 and row.get("native") == dict(read=1, handles=1, stop=1, dacl=1)
-                and observation == expected
+                and observation == sessions and pipe_evidence and (diagnosis if plain else git_session)
                 and all(e.get("token_dacl") is restricted for e in events if "opencode" in e)
                 and tools.get("own_repo") == 0 and tools.get("own_root") == 1
-                and tools.get("pipe") == tools.get("pipe_dac") == (5 if restricted else 0)
-                and tools.get("pipe_private") == 0 and tools.get("explicit_acl") == [1, 1]
                 and events[-1].get("functional") is True and events[-1].get("finished") is True)
-    print("MEASURE", json.dumps(dict(single=complete, git_session=observation.get("repo"), deployment=False, mode=mode)), flush=True)
+    print("MEASURE", json.dumps(dict(single=complete, main_root="plain" if plain else "repo",
+                                    plain_task=plain_task, git_session=git_session, git_http=observation.get("repo"),
+                                    pipe_evidence=pipe_evidence, git_spawn_error=git_error,
+                                    diagnosis=diagnosis, deployment=False, mode=mode)), flush=True)
+    if restricted and not git_session:
+        print("::warning::Сеанс в Git под ограниченным маркером не принят. Два запуска запрещены.")
     return complete
 
 

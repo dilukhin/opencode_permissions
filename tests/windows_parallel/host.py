@@ -462,6 +462,10 @@ def report(k, p, job):
     valid &= (tools.get("owner") == tools.get("exe_write") == 0 and row["blocked"]
               and all(tools.get(name) == 1 for name in ("tty", "python", "own", "git")))
     exit_ok = code.value == 92 if k == "fault" else row["success"] and code.value == 0
+    if SINGLE and exit_ok:
+        sample = ROOT / PROJECTS[k] / (k + ".txt")
+        valid &= (not sample.is_symlink() and sample.read_text(encoding="utf-8") == "revised\n"
+                  and (folder / "plain" / sample.name).read_text(encoding="utf-8") == "revised\n")
     return valid and exit_ok and not stats(job)["active"]
 
 

@@ -487,6 +487,13 @@ def client():
                                 require([p["name"] for p in parts] == ["read", "edit", "read"]
                                         and all(p["state"]["status"] == "completed" for p in parts), 39)
                                 require(any("revised" in c.get("text", "") for c in parts[-1]["state"]["content"]), 40)
+                                if os.getenv("PAIR_SINGLE"):
+                                    require(any("sample" in c.get("text", "")
+                                                for c in parts[0]["state"]["content"]), 54)
+                                    require(not api(route + "/permission")["data"]
+                                            and not api(route + "/form")["data"]
+                                            and not api("/api/permission/saved")["data"], 55)
+                                    api(route, method="DELETE", timeout=6)
                             code = 0
                         except HTTPError as exc:
                             payload = exc.read(8192).lower()
