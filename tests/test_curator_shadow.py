@@ -18,7 +18,7 @@ class ShadowTest(unittest.TestCase):
     def test_closed_corpus(self):
         result = synthetic()
         self.assertEqual(result["groups"], 20)
-        self.assertEqual(result["injected"], 2)
+        self.assertEqual(result["injected"], 8)
         self.assertEqual(result["extra_escalations"] + result["missed_escalations"], 0)
 
     def test_observer_has_no_transport_or_oracle(self):
@@ -31,7 +31,7 @@ class ShadowTest(unittest.TestCase):
         with self.assertRaises(AssertionError):
             audit((Event("open"),), 2, {}, 12)
         with self.assertRaises(AssertionError):
-            audit((Event("result", value="model_claim"),), 1,
+            audit((Event("result", value="model_claim", sequence=1),), 1,
                   {"outcomes": {Key(): "verified"}}, 18)
 
     def test_no_inheritance_after_rebinding(self):
@@ -62,11 +62,24 @@ class ShadowTest(unittest.TestCase):
              ("open", "form", 1), ("closed", "form", 1), ("done", "task", 2)]
         traces = ([("read", [("done", "task", 0)])] * 2 + [("question", q)] * 2
                   + [("deny", [("deny", "task", 0)])] * 2) * 2
-        traces = [(tool, [row + (i+1, 0, 0) if tool == "deny" else row + (i+1, 5, 6)
-                          for row in rows]) for i, (tool, rows) in enumerate(traces)]
+        traces = [((i//6, tool, ("first", "repeat")[i % 2]),
+                   [(seq, *row, i+1, 0, 0) if tool == "deny" else (seq, *row, i+1, 5, 6)
+                    for seq, row in enumerate(rows, 1)]) for i, (tool, rows) in enumerate(traces)]
         counts = [len(rows) for _, rows in traces]
         self.assertEqual(verify_live(traces, counts), 8)
-        q = traces[2][1]
-        for faulty in [q[:-1], list(reversed(q)), q[:1] + [("closed", "permission", 1, 3, 5, 6)] + q[2:], q[:1]+[q[1][:-1]+(99,)]+q[2:]]:
+        pair, q = traces[2]
+        with self.assertRaisesRegex(AssertionError, "substituted session"):
+            verify_live(traces[:2] + [traces[3], traces[2]] + traces[4:], counts)
+        for faulty in [q[:-1], list(reversed(q)), q[:1]+[(2, "closed", "permission", 1, 3, 5, 6)]+q[2:],
+                       q[:1]+[q[1][:-1]+(99,)]+q[2:], [(4, *q[0][1:])]+q[1:]]:
             with self.assertRaises(AssertionError):
-                verify_live(traces[:2] + [("question", faulty)] + traces[3:], counts)
+                verify_live(traces[:2] + [(pair, faulty)] + traces[3:], counts)
+
+    def test_disconnect_before_open_and_discard_late_advice(self):
+        e = Event("open", binding=Binding(action="directory", goal="backup", target="archive"))
+        for reason in ("verified", "model_claim"):
+            state = replay([e, replace(e, name="result", value=reason), replace(e, name="tick")], True)
+            self.assertFalse(state.signals or state.pending or state.delivered)
+            self.assertEqual(bool(state.outcomes), reason == "verified")
+        state = replay([replace(e, name="disconnect"), e, replace(e, name="tick")], True)
+        self.assertFalse(state.signals or state.pending or state.delivered)

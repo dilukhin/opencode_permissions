@@ -208,7 +208,7 @@ def run(version, binary):
                                 kind = key[0] if key else "task"
                                 def alias(group, value):
                                     return aliases.setdefault((index, tool, group, value), len(aliases) + 1)
-                                rows.append((event, kind, alias(kind, key), alias("session", session),
+                                rows.append((len(rows)+1, event, kind, alias(kind, key), alias("session", session),
                                              alias("message", source.get("messageID")) if source else 0,
                                              alias("part", source.get("id")) if source else 0))
 
@@ -218,7 +218,7 @@ def run(version, binary):
                                           ["tool_calls", "stop"] * (1 if phase == "first" else 2)), "model rounds")
                         require(controls.setdefault(pair, result) == result, "different outcomes")
                         if variant == "B":
-                            recordings.append((tool, tuple(rows)))
+                            recordings.append((pair, tuple(rows)))
                             expected.append(1 + 2 * (result[2] + result[3]))
                         require(sample.read_bytes() == marker.encode(), "sample changed")
                         print(json.dumps(dict(version=version, run=index, variant=variant, case=tool, phase=phase,

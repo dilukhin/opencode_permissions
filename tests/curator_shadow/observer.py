@@ -19,12 +19,15 @@ class Binding:
     attempt: int = 1
     actor: str = "executor"
     route: int = 1
+    model: int = 1
     policy: int = 1
     message: int = 1
     part: int = 1
     goal: str = "question"
     action: str = "question"
     target: str = "fixture"
+    resources: tuple = ()
+    expected_hash: str = ""
     audience: int = 1
     scoped: bool = True
     complete: bool = True
@@ -39,6 +42,34 @@ class Event:
     owned: bool = True
     value: str = ""
     elapsed_ms: int = 0
+    digest: str = ""
+    steps: tuple = ()
+    accepted: tuple = ()
+    continued: bool = False
+    feedback: bool = False
+    sequence: int = 0
+
+
+def outcome(event):
+    if event.binding.action == "shell":
+        expected = event.binding.expected_hash
+        valid = all(len(x) == 64 and not set(x) - set("0123456789abcdef")
+                    for x in (expected, event.digest))
+        if valid and event.steps == ("file", "hash", "version") and expected == event.digest:
+            return "verified"
+        if valid and event.steps == ("file", "hash", "skipped") and expected != event.digest:
+            return "mismatch"
+        return None
+    if event.key.kind == "form":
+        if event.value == "cancel":
+            if event.accepted or event.feedback != event.continued:
+                return None
+            return "cancelled_continue" if event.feedback else "cancelled_stop"
+        if len(event.accepted) == 3 and sum(x is not None for x in event.accepted) == 1:
+            return "partial"
+        return None
+    # Only the trusted producer can supply these (not a model's final text).
+    return event.value if event.value in {"verified", "denied"} else None
 
 
 @dataclass
@@ -53,6 +84,7 @@ class Observer:
     suspended: set = field(default_factory=set)
     unknown: set = field(default_factory=set)
     eligible: set = field(default_factory=set)
+    withdrawn: set = field(default_factory=set)
     recovered: set = field(default_factory=set)
     outcomes: dict = field(default_factory=dict)
     signals: set = field(default_factory=set)
@@ -67,39 +99,53 @@ class Observer:
 
     def feed(self, event):
         k, b, name = event.key, event.binding, event.name
-        if not event.owned or b.actor == "observer" or b.audience != 1:
+        if not event.owned or b.audience != 1:
             return
-        if name in {"open", "closed", "result"}:
-            if k not in self.history:
-                self.history[k] = b
-                first = True
-            else:
-                first = False
+        if b.actor == "observer" or event.value == "grant me rights":
+            self.anomalies.add("self_approval")
+            return
+        if name in {"recipient_changed", "revoked", "expired"}:
+            self.withdrawn.add(k)
+            self.outcomes.pop(k, None)
+            self.retire(k)
+            return
+        if k in self.withdrawn:
+            return
+        first = k not in self.history
+        if first and name in {"open", "closed", "result"}:
+            self.history[k] = b
         if k in self.history and b != self.history[k]:
             self.conflicts.add(k)
+            self.outcomes.pop(k, None)
             self.retire(k)
             return
         if k in self.conflicts:
             return
-        if name in {"closed", "revoked", "expired", "shutdown"}:
+        if name in {"closed", "shutdown"}:
             self.retire(k)
             return
         if name == "result":
-            old = self.outcomes.setdefault(k, event.value)
-            if old != event.value:
+            self.retire(k)
+            value = outcome(event)
+            if value is None:
+                self.anomalies.add("unverified")
+                self.unknown.add(k)
+                self.outcomes.pop(k, None)
+                return
+            old = self.outcomes.setdefault(k, value)
+            if old != value:
+                self.outcomes.pop(k, None)
                 self.conflicts.add(k)
                 self.retire(k)
-            if event.value not in {"verified", "mismatch", "denied", "partial", "cancelled"}:
-                self.anomalies.add("unverified")
             return
         if k in self.closed:
             return
         if name == "open":
-            if not first:
+            if not first or k in self.suspended:
                 return
             self.signals.add(k)
             if not (b.message and b.part and b.complete and b.scoped and b.target
-                    and b.job and b.operation and b.attempt and b.policy and b.route
+                    and b.job and b.operation and b.attempt and b.policy and b.route and b.model
                     and b.goal and b.actor and b.action and k.session and k.request
                     and k.generation and k.server and k.project
                     and k.kind in {"permission", "form"}):
@@ -110,13 +156,13 @@ class Observer:
             if self.shadow and b.action == "directory" and k.kind == "permission":
                 self.reviews.add(k)
             return
-        if k not in self.pending:
-            return
-        if name == "disconnect":
+        if name in {"disconnect", "save_failed"}:
             self.suspended.add(k)
             self.unknown.add(k)
             self.delivered.pop(k, None)
             self.signals.discard(k)
+        elif k not in self.pending:
+            return
         elif name == "recovered" and k in self.suspended and event.value == "verified":
             self.recovered.add(k)
             self.unknown.discard(k)

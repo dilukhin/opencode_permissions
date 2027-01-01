@@ -14,6 +14,7 @@ def check(ok, reason):
 
 def audit(events, expected_count, expected, number):
     check(len(events) == expected_count, "missing event")
+    check(all(row.sequence == i for i, row in enumerate(events, 1)), "delivery sequence")
     elapsed = []
     for mode in (False, True):
         start = perf_counter_ns()
@@ -38,10 +39,9 @@ def synthetic():
     counts = dict(cases=0, eligible=0, reviewed=0, related=0, clarify=0, injected=0,
                   extra_escalations=0, missed_escalations=0)
     groups = set()
-    for number, rows, expected in corpus():
+    for number, events, count, expected in corpus():
         groups.add(number)
-        events = tuple(rows)
-        state, elapsed = audit(events, len(events), expected, number)
+        state, elapsed = audit(events, count, expected, number)
         for values, duration in zip(times, elapsed):
             values.append(duration)
         counts["cases"] += 1
@@ -67,25 +67,26 @@ def verify_live(recordings, counts):
     check(len(recordings) == len(counts) == 12, "missing B sessions")
     sessions = set()
     count = 0
-    for number, (tool, rows) in enumerate(recordings):
-        check(tool == ("read", "question", "deny")[(number // 2) % 3], "order")
+    for number, (pair, rows) in enumerate(recordings):
+        tool = ("read", "question", "deny")[(number // 2) % 3]
+        check(pair == (number//6, tool, ("first", "repeat")[number % 2]), "substituted session")
         expected = 5 if tool == "question" else 1
         check(len(rows) == counts[number] == expected, "observation gap")
         identity = number + 1
-        session, message, part = rows[0][3:]
+        session, message, part = rows[0][4:]
         check(session > 0 and session not in sessions, "repeated session alias")
         check((message > 0 and part > 0) if tool != "deny" else (message == part == 0), "tool evidence")
         key = Key(generation=number//2 + 1, project=number//2 + 1, session=session, kind="task")
         events = []
         binding = Binding(job=identity, operation=identity, message=message, part=part, action=tool, goal=tool)
         closed = set()
-        for seq, (event, kind, token, *source) in enumerate(rows):
+        for seq, (delivery, event, kind, token, *source) in enumerate(rows):
             check(source == [session, message, part], "event source")
             check(seq < expected, "extra event")
             if seq == expected - 1:
                 check(kind == "task" and event == ("deny" if tool == "deny" else "done"), "wrong outcome")
                 value = "denied" if tool == "deny" else "verified"
-                events.append(Event("result", key, binding, value=value))
+                events.append(Event("result", key, binding, value=value, sequence=delivery))
             else:
                 check(kind == ("permission" if seq < 2 else "form"), "wrong order")
                 check(event == ("open" if seq % 2 == 0 else "closed"), "missing closure")
@@ -93,9 +94,10 @@ def verify_live(recordings, counts):
                 if event == "closed":
                     check(events[-1].key == child, "wrong closed key")
                     closed.add(child)
-                events.append(Event(event, child, binding))
+                events.append(Event(event, child, binding, sequence=delivery))
         sessions.add(session)
+        closed.add(key)
         state, _ = audit(tuple(events), expected, dict(closed=closed, outcomes={key: value}), number)
-        count += len(state.closed)
+        count += len(state.closed - {key})
     check(len(sessions) == 12 and count == 8, "coverage")
     return count
