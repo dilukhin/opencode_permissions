@@ -201,3 +201,54 @@ def baseline(binary, version, plugin, provider, ready):
                                       "version": version, "effect": expected,
                                       "shell_rejections": 2 if source == "ask" else 0,
                                       "ui_prompts": None}), flush=True)
+
+
+def shipped_preview(binary, provider, ready):
+    """Фактический комплект поставки. Только решения, без выполнения и без сохранения."""
+    from project_profile_launch import configured_env
+    downstream = Path(__file__).resolve().parents[2] / "downstream"
+    with tempfile.TemporaryDirectory() as temp:
+        base = Path(temp).resolve()
+        project = base / "project"
+        project.mkdir()
+        plain = isolated_env(base / "home")
+        subprocess.run(["git", "init", "-q"], cwd=project, env=plain, check=True, timeout=15)
+        shipped = configured_env(plain, project, downstream / "templates/trusted-project-v2",
+                                 "2.4.6", preview=True)
+        config = Path(plain["XDG_CONFIG_HOME"]) / "opencode" / "opencode.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        probes = commands("a" * 40) + ["git status --short", "git status --short --branch"]
+        for initial in ("allow", "ask", "deny"):
+            rules = json.loads(LEGACY.read_bytes())
+            rules["permission"]["bash"].update(dict.fromkeys(probes, initial))
+            config.write_text(json.dumps({**rules, "provider": provider}), encoding="utf-8")
+            matrix = []
+            for env in (plain, shipped):
+                with private_server(binary, project, env) as api:
+                    if env is shipped:
+                        ready(api)
+                    wait_for_agent(api, project, "legacy")
+                    saved = api("/api/permission/saved")["data"]
+                    session = api("/api/session", {"agent": "build",
+                                  "location": {"directory": str(project)}})["data"]["id"]
+                    route = f"/api/session/{session}/permission"
+                    decisions = []
+                    for cmd in probes:
+                        row = api(route, {"agent": "build", "action": "shell", "resources": [cmd],
+                                         "save": [], "metadata": {"previewCall": {
+                                             "tool": "shell", "input": {"command": cmd}}}})["data"]
+                        decisions.append(row["effect"])
+                        if row["effect"] == "ask":
+                            pending, = api(route)["data"]
+                            if pending["id"] != row["id"] or pending["resources"] != [cmd]:
+                                raise AssertionError("Чужой запрос прогноза")
+                            api(route + "/" + row["id"] + "/reply", {"decision": "reject"})
+                        if api(route)["data"] or api("/api/permission/saved")["data"] != saved:
+                            raise AssertionError("Прогноз оставил запрос или изменил согласия")
+                    matrix.append(decisions)
+            expected = ["deny"] * 4 if initial == "deny" else ["ask", "ask", "allow", "ask"]
+            if matrix != [[initial] * 4, expected]:
+                raise AssertionError(("Изменилась поставка, требуется разбор решений", matrix))
+            print(json.dumps({"initial": initial, "shipped_preview": dict(zip(
+                ("verify", "refs", "short", "branch"), matrix[1])), "executed": False,
+                "deployment_authorized": False, "ui_prompts": None}), flush=True)

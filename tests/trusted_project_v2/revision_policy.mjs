@@ -12,7 +12,7 @@ childProcess.execFile[promisify.custom] = () => {
   throw new Error("stub")
 }
 syncBuiltinESMExports()
-const {default: profile} = await import("./entry.js")
+const {default: profile, isShellBlock} = await import("./entry.js")
 import spec from "./binding.js"
 import {resource, exactRequest} from "./revision_resource.js"
 
@@ -117,6 +117,14 @@ for (const input of [{mode: "verify", oid: "a".repeat(40)}, {mode: "refs"}]) {
   }
   const cmd = resource(input)
   assert.ok(cmd)
+  const denial = {_tag: "Permission.BlockedError", permission: "shell", resources: [cmd],
+    rules: [{action: "shell", resource: cmd, effect: "deny"}]}
+  assert.equal(isShellBlock(denial, cmd), true)
+  for (const other of [new Error("Permission denied: shell"), {...denial, _tag: "Permission.DeclinedError"},
+    {...denial, permission: "git_revision"}, {...denial, resources: ["other"]},
+    {...denial, resources: [cmd, cmd]}, {...denial, rules: []},
+    {...denial, rules: [{...denial.rules[0], effect: "ask"}]}])
+    assert.equal(isShellBlock(other, cmd), false)
   const call = {tool: "git_revision", input}
   // Без активной проверки внутри исполнителя совпадение строки недостаточно.
   for (const effect of ["deny", "ask", "allow"])

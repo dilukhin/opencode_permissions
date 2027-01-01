@@ -77,6 +77,8 @@ def main(binary, version):
             from branch_trial import exercise_branch
             from structured_status import exercise_status
             from structured_revision import exercise_revisions
+            from revision_trial import shipped_preview
+            shipped_preview(binary, provider, ready)
             exercise_revisions(binary, plugin, provider, ready, plain=True)
             exercise_revisions(binary, plugin, provider, ready)
             exercise_revisions(binary, plugin, provider, ready, plain=True, route=True)

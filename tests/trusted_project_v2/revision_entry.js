@@ -10,6 +10,14 @@ import { exactRequest, resource } from "./revision_resource.js"
 const execute = promisify(execFile)
 const refused = "Проверка ревизий недоступна. Не повторяйте через оболочку."
 
+// Стенд 2.4.6. Текст исключения и код завершения сами по себе ничего не доказывают.
+export function isShellBlock(error, command) {
+  return error?._tag === "Permission.BlockedError" && error.permission === "shell" &&
+    Array.isArray(error.resources) && error.resources.length === 1 && error.resources[0] === command &&
+    Array.isArray(error.rules) && error.rules.some(rule =>
+      rule.action === "shell" && rule.resource === command && rule.effect === "deny")
+}
+
 function verified() {
   for (const [file, digest] of [[spec.python, spec.pythonDigest], [spec.reader, spec.digest],
                                 [spec.dependency, spec.dependencyDigest]]) {
@@ -52,6 +60,9 @@ async function install(ctx, root, calls) {
         active.checking = true
         try {
           await ctx.permission.assert({...base, action: "shell", resources: [command]})
+        } catch (error) {
+          if (isShellBlock(error, command)) fs.appendFileSync(spec.blockLog, request.mode + "\n")
+          throw error
         } finally {
           active.checking = false
         }
