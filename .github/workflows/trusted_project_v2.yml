@@ -62,3 +62,7 @@ jobs:
           echo "$digest  $archive" | sha256sum --check
           if [[ "$RUNNER_OS" == Windows ]]; then python -m zipfile -e "$archive" .; else tar -xzf "$archive"; fi
           python "$GITHUB_WORKSPACE/tests/trusted_project_v2/runtime.py" --binary "./$binary" --version "$VERSION"
+          if [[ "$VERSION" == 2.4.6 ]]; then
+            python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_trial.py" --binary "./$binary"
+            python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_trial.py" --binary "./$binary" --controls
+          fi
