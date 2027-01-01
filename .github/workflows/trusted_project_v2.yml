@@ -6,6 +6,8 @@ on:
       - 'policy/trusted-project-v2/**'
       - 'policy/trusted-project-v2.compatibility.json'
       - 'tests/trusted_project_v2/**'
+      - 'tools/permission_observation.py'
+      - 'tests/test_permission_observation.py'
       - 'runtime/git_status/**'
   workflow_dispatch:
 
@@ -20,7 +22,7 @@ jobs:
         os: [ubuntu-24.04, windows-2022]
         version: ['2.4.2', '2.4.6']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,6 +36,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python -m unittest discover -s tests -p test_permission_observation.py
       - run: node tests/trusted_project_v2/policy.mjs
       - name: Verify the release archive and exercise the private server
         shell: bash
@@ -61,6 +64,9 @@ jobs:
           curl --fail --location --retry 2 -o "$archive" "https://github.com/anomalyco/opencode/releases/download/v$VERSION/$archive"
           echo "$digest  $archive" | sha256sum --check
           if [[ "$RUNNER_OS" == Windows ]]; then python -m zipfile -e "$archive" .; else tar -xzf "$archive"; fi
+          if [[ "$VERSION" == 2.4.6 ]]; then
+            python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_scope.py" --binary "./$binary"
+          fi
           python "$GITHUB_WORKSPACE/tests/trusted_project_v2/runtime.py" --binary "./$binary" --version "$VERSION"
           if [[ "$VERSION" == 2.4.6 ]]; then
             python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_trial.py" --binary "./$binary"

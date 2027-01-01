@@ -2,15 +2,25 @@
 
 import json
 import subprocess
+import sys
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
 from question_server import form_server
 from question_trial import (
-    ALLOW_QUESTION, ANSWERS, DONE, LEGACY, QUESTIONS, SELECTIONS, create_session, fixture, form_matches, observe,
+    VERSION, ALLOW_QUESTION, ANSWERS, DONE, LEGACY, QUESTIONS, SELECTIONS, create_session, fixture, form_matches, observe,
     prepared_fixture, private_server, question_model, question_source, terminal, tool_calls, wait_for_agent, write_config,
 )
+
+
+def report(**fields):
+    print(json.dumps({"version": VERSION, "platform": sys.platform, **fields}), flush=True)
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
 
 
 def start_question(api, project):
@@ -43,8 +53,8 @@ def expect_http(status, send):
 
 
 def nothing_pending(api, route):
-    assert not api(route + "/permission")["data"]
-    assert not api(route + "/form")["data"]
+    check(not api(route + "/permission")["data"], "Unexpected fixture state")
+    check(not api(route + "/form")["data"], "Unexpected fixture state")
 
 
 def effects(api, route, agent, cases):
@@ -77,12 +87,14 @@ def snapshot(api, project):
     return result
 
 
-def boundaries(binary, baseline):
+def boundaries(binary, baseline, profile):
     # Explicit deny and ask are controls, not candidates to receive an added allow.
     configured = {"agents": {"fixture-reviewer": {"permissions": [
         {"action": "question", "resource": "*", "effect": "deny"},
     ]}}}
-    baseline = {**baseline, **configured}
+    agents = baseline.get("agents", {})
+    check("fixture-reviewer" not in agents, "Reviewer already configured")
+    baseline = {**baseline, "agents": {**agents, **configured["agents"]}}
     expected_changes = {
         (location, "build", "question", "*"): ("ask", "allow")
         for location in ("parent", "nested")
@@ -98,18 +110,19 @@ def boundaries(binary, baseline):
         write_config(config, ALLOW_QUESTION)
         with private_server(binary, project, env) as api:
             after = snapshot(api, project)
-        assert json.loads(config.read_text(encoding="utf-8")) == ALLOW_QUESTION
+        check(json.loads(config.read_text(encoding="utf-8")) == ALLOW_QUESTION, "Unexpected fixture state")
         config.unlink()
         # Restart only this test server because isolated_env disables the file watcher.
         with private_server(binary, project, env) as api:
-            assert snapshot(api, project) == before, "Removing the fixture rule did not restore decisions"
+            restored = snapshot(api, project)
+            check(restored == before, "Removing the fixture rule did not restore decisions")
     assert before.keys() == after.keys()
     assert {key: (value, after[key]) for key, value in before.items() if value != after[key]} == expected_changes
     assert after["neighbor", "build", "question", "*"] == "ask"
     assert after["parent", "fixture-reviewer", "question", "*"] == "deny"
-    print(json.dumps({"control": "scope_and_return", "paired_decisions": len(before),
-                      "changed": ["parent/build/question", "nested/build/question"],
-                      "restored": True, "general_question": after["parent", "general", "question", "*"]}), flush=True)
+    report(control="scope_and_return", profile=profile, paired_decisions=len(before),
+           changed=["parent/build/question", "nested/build/question"],
+           restored=True, general_question=after["parent", "general", "question", "*"])
 
 
 def explicit_controls(binary, legacy):
@@ -120,11 +133,11 @@ def explicit_controls(binary, legacy):
         ) as (api, project, _):
             if effect == "deny":
                 _, route = create_session(api, project)
-                assert effects(api, route, "build", [("question", "*")]) == {("question", "*"): "deny"}
+                check(effects(api, route, "build", [("question", "*")]) == {("question", "*"): "deny"}, "Unexpected fixture state")
             else:
                 session, route = start_question(api, project)
                 pending = await_value(lambda: api(route + "/permission")["data"], "No question permission")
-                assert len(pending) == 1 and not api(route + "/form")["data"]
+                check(len(pending) == 1 and not api(route + "/form")["data"], "Unexpected fixture state")
                 calls = tool_calls(messages(api, route))
                 assert len(calls) == 1 and calls[0][1]["name"] == "question"
                 request = pending[0]
@@ -147,7 +160,9 @@ def partial_and_interrupt(binary, legacy):
         assert rounds == ["tool_calls", "stop"]
         _, control = create_session(api, project)
         cases = [("edit", "ordinary.txt"), ("read", "protected.env")]
-        assert effects(api, route, "build", cases) == effects(api, control, "build", cases) == {
+        actual = effects(api, route, "build", cases)
+        reference = effects(api, control, "build", cases)
+        assert actual == reference == {
             ("edit", "ordinary.txt"): "ask", ("read", "protected.env"): "deny",
         }
         print(json.dumps({"control": "partial_answer", "model_answers": 1, "unanswered": 2,
@@ -160,7 +175,7 @@ def partial_and_interrupt(binary, legacy):
             _, other = create_session(api, project)
             if patch is None:
                 pending = await_value(lambda: api(route + "/permission")["data"], "No question permission")
-                assert len(pending) == 1 and not api(route + "/form")["data"]
+                check(len(pending) == 1 and not api(route + "/form")["data"], "Unexpected fixture state")
                 request = pending[0]
                 calls = tool_calls(messages(api, route))
                 assert len(calls) == 1 and calls[0][1]["name"] == "question"
@@ -179,8 +194,8 @@ def partial_and_interrupt(binary, legacy):
             form = forms[0]["id"]
             expect_http(404, lambda: api(f"{other}/form/{form}/reply", {"answer": ANSWERS}))
             expect_http(404, lambda: api(f"{route}/form/frm_stale/reply", {"answer": ANSWERS}))
-            assert api(route + "/form")["data"] == forms
-            assert api(route + "/interrupt", {})["interrupted"] is True
+            check(api(route + "/form")["data"] == forms, "Unexpected fixture state")
+            check(api(route + "/interrupt", {})["interrupted"] is True, "Unexpected interrupt result")
             idle = await_value(lambda: terminal(messages(api, route)), "No terminal outcome after interrupt")
             assert idle["outcome"] == "interrupted" and rounds == ["tool_calls"]
             nothing_pending(api, route)
@@ -210,17 +225,17 @@ def permission_cascade(binary, legacy):
         second = request(route, "msg_one", "two.txt")
         different = request(route, "msg_two", "three.txt")
         foreign = request(other, "msg_one", "four.txt")
-        assert pending(route) == {first, second, different} and pending(other) == {foreign}
+        check(pending(route) == {first, second, different} and pending(other) == {foreign}, "Unexpected fixture state")
         api(f"{route}/permission/{first}/reply", {"decision": "reject"})
-        assert pending(route) == {different} and pending(other) == {foreign}
+        check(pending(route) == {different} and pending(other) == {foreign}, "Unexpected fixture state")
         api(f"{route}/permission/{different}/reply", {"decision": "reject"})
         api(f"{other}/permission/{foreign}/reply", {"decision": "reject"})
         first = request(route, "msg_three", "exact.txt", save=["exact.txt"])
         matched = request(other, "msg_four", "exact.txt")
         different = request(other, "msg_four", "survives.txt")
-        assert pending(route) == {first} and pending(other) == {matched, different}
+        check(pending(route) == {first} and pending(other) == {matched, different}, "Unexpected fixture state")
         api(f"{route}/permission/{first}/reply", {"decision": "always"})
-        assert pending(route) == set() and pending(other) == {different}
+        check(pending(route) == set() and pending(other) == {different}, "Unexpected fixture state")
         api(f"{other}/permission/{different}/reply", {"decision": "reject"})
         nothing_pending(api, other)
         print(json.dumps({"control": "native_cascade", "reject_same_message_only": True,
@@ -241,7 +256,8 @@ def form_cancellation(binary, legacy):
             resource = f"{route}/form/{forms[0]['id']}"
             query = "?" + urlencode({"message": reason}) if reason is not None else ""
             api(resource + query, method="DELETE")
-            assert api(resource)["data"]["state"] == (
+            state = api(resource)["data"]["state"]
+            assert state == (
                 {"status": "cancelled", "message": reason} if reason is not None else {"status": "cancelled"}
             )
             idle = await_value(lambda: terminal(messages(api, route)), "No terminal outcome after form cancellation")
@@ -312,20 +328,20 @@ def observation_faults(binary, legacy):
             assert len(observed) == 1 and rounds == ["tool_calls"]
             if fault == "duplicate_call":
                 assert len(duplicated_calls) == 1
-            assert api(route + "/interrupt", {})["interrupted"] is True
+            check(api(route + "/interrupt", {})["interrupted"] is True, "Unexpected interrupt result")
             idle = await_value(lambda: terminal(messages(api, route)), "No terminal outcome after cleanup")
             assert idle["outcome"] == "interrupted"
             nothing_pending(api, route)
-            print(json.dumps({"control": "observer_fault", "fault": fault,
-                              "verdict": verdict, "replies_sent": 0}), flush=True)
+            report(control="observer_fault", fault=fault, verdict=verdict,
+                   expected="FAIL" if expected_error is not None else "INCONCLUSIVE", replies_sent=0)
 
 
 def main(binary):
     legacy = json.loads(LEGACY.read_bytes())
-    boundaries(binary, legacy)
+    boundaries(binary, legacy, "legacy")
     # Approximation of W1's publicly reported decisions, never the owner's configuration.
     w1 = {**legacy, "permission": {**legacy["permission"], "glob": "allow", "grep": "allow", "task": "allow"}}
-    boundaries(binary, w1)
+    boundaries(binary, w1, "W1-approximation")
     explicit_controls(binary, legacy)
     partial_and_interrupt(binary, legacy)
     permission_cascade(binary, legacy)

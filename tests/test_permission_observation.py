@@ -1,6 +1,10 @@
 """Синтетические проверки, без профиля и журналов пользователя."""
 
 import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 import unittest
 from dataclasses import replace
 
@@ -127,6 +131,49 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(three.result()["interruptions"], 1)
         self.assertEqual(three.result()["wait_ms"], 4)
         self.assertEqual(sum(three.result()["human"].values()), 0)
+
+    def test_ui_order_and_delivery(self):
+        for sequence, cards, decisions in [
+            ("asked shown once replied", 1, 1),
+            ("asked shown shown once once replied", 1, 1),
+            ("asked replied", 0, 0),
+            ("asked shown replied", 1, 0),
+            ("asked replied shown once", None, None),
+            ("asked shown replied once", None, None),
+            ("asked shown replied always", None, None),
+            ("asked shown replied reject", None, None),
+        ]:
+            with self.subTest(sequence=sequence):
+                trial = TrialObservation(self.key, ui=True)
+                for ms, event in enumerate(sequence.split(), 1):
+                    trial.event(event, 0, ms)
+                trial.form(0, 3, 10)
+                trial.finish(complete=True, verified=True, answers_verified=3, requests_seen=1)
+                result = trial.result()
+                pair = compare_trials(trial, self.trial(ui=True))
+                self.assertEqual(pair["asked_delta"], 1)
+                self.assertEqual(result["ui_cards"], cards)
+                self.assertEqual(pair["ui_cards_delta"], cards)
+                self.assertEqual(pair["ui_reduction_pct"], 100 if cards else None)
+                if decisions is None:
+                    for key in ("human", "interruptions", "wait_ms"):
+                        self.assertIsNone(result[key])
+                else:
+                    self.assertEqual(sum(result["human"].values()), decisions)
+
+    def test_optimization_stops_before_server_setup(self):
+        entry = Path(__file__).parent / "trusted_project_v2" / "question_trial.py"
+        for mode in ([], ["--controls"]):
+            for flag in ([], ["-O"]):
+                with self.subTest(mode=mode, flag=flag):
+                    env = os.environ.copy()
+                    env.pop("PYTHONOPTIMIZE", None)
+                    if not flag:
+                        env["PYTHONOPTIMIZE"] = "1"
+                    result = subprocess.run([sys.executable, *flag, str(entry), *mode],
+                                            env=env, capture_output=True, timeout=15)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"The question fixture requires assertions", result.stderr)
 
     def test_incomplete_stream_and_unclosed_wait(self):
         self.assert_no_gain(self.trial(1), self.trial(complete=False))

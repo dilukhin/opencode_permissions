@@ -9,6 +9,7 @@ class Observation:
 
     def __init__(self, *, ui=False):
         self._ui = ui
+        self._ui_ordered = True
         self._requests = set()
         self._shown = set()
         self._choices = {}
@@ -26,6 +27,10 @@ class Observation:
         elif kind == "replied" and number in self._requests:
             # Ответ сервера может автоматически закрыть несколько запросов.
             self._replies.add(number)
+        elif self._ui and kind in ("shown", "once", "always", "reject") and number in self._replies:
+            # Пришедшее после закрытия событие нельзя приписать человеку.
+            # Сведения API остаются пригодными независимо от полноты интерфейса.
+            self._ui_ordered = False
         elif self._ui and kind == "shown" and number in self._requests:
             self._shown.add(number)
         elif self._ui and kind in ("once", "always", "reject") and number in self._shown:
@@ -43,7 +48,7 @@ class Observation:
 
     def summary(self, *, complete=False):
         # Пропуск данных, отключённое наблюдение и незавершённое ожидание не равны нулю.
-        known = (self._ui and complete is True and self._waiting is None
+        known = (self._ui and self._ui_ordered and complete is True and self._waiting is None
                  and self._requests == self._replies)
         choices = Counter(self._choices.values())
         return {
