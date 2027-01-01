@@ -22,7 +22,7 @@ jobs:
         os: [ubuntu-24.04, windows-2022]
         version: ['2.4.2', '2.4.6']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,4 +68,5 @@ jobs:
           if [[ "$VERSION" == 2.4.6 ]]; then
             python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_trial.py" --binary "./$binary"
             python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_trial.py" --binary "./$binary" --controls
+            python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_scope.py" --binary "./$binary"
           fi

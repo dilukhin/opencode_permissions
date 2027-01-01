@@ -24,6 +24,7 @@ from tools.permission_observation import TrialKey, TrialObservation, compare_tri
 
 VERSION = "2.4.6"
 DONE = "Fixture verified three answers."
+UNAVAILABLE = "Question tool unavailable."
 QUESTIONS = [
     {"header": header, "question": prompt, "options": [
         {"label": label, "description": label} for label in labels
@@ -58,7 +59,7 @@ def terminal(messages):
 
 
 @contextmanager
-def question_model(batches, answers, *, cancellation_message=None):
+def question_model(batches, answers, *, cancellation_message=None, allow_hidden=False):
     """Same streaming Chat Completions protocol as the downstream fixture."""
     rounds = []
     expected = [
@@ -89,7 +90,9 @@ def question_model(batches, answers, *, cancellation_message=None):
                 rounds.append("unexpected")
                 self.send_error(400, "Unexpected model request or tool result")
                 return
-            if index < len(batches) and "question" in names:
+            if allow_hidden and not index and "question" not in names:
+                delta, finish = {"content": UNAVAILABLE}, "stop"
+            elif index < len(batches) and "question" in names:
                 delta = {"tool_calls": [{"index": 0, "id": f"call_question_{index}", "type": "function",
                                          "function": {"name": "question",
                                                       "arguments": json.dumps({"questions": batches[index]})}}]}
@@ -100,7 +103,7 @@ def question_model(batches, answers, *, cancellation_message=None):
                 rounds.append("unexpected")
                 self.send_error(400, "Unexpected model request or tool result")
                 return
-            rounds.append(finish)
+            rounds.append("hidden" if delta.get("content") == UNAVAILABLE else finish)
             chunks = (
                 {"id": f"completion-{len(rounds)}", "object": "chat.completion.chunk", "created": 1,
                  "model": "fixture", "choices": [{"index": 0, "delta": part, "finish_reason": reason}]}
@@ -165,8 +168,8 @@ def check_empty(api, route, saved):
         raise AssertionError("Unexpected saved approval or pending interaction")
 
 
-def observe(api, project, asks_per_call, batches, answers, selections, *, timeout=45, counter=None):
-    session, route = create_session(api, project)
+def observe(api, project, asks_per_call, batches, answers, selections, *, timeout=45, counter=None, agent="build"):
+    session, route = create_session(api, project, agent)
     saved = "/api/permission/saved?" + urlencode({"location[directory]": str(project)})
     check_empty(api, route, saved)
     api(route + "/prompt", {"text": "Ask the fixture questions."})
