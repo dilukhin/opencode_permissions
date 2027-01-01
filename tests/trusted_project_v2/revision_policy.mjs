@@ -119,12 +119,14 @@ for (const input of [{mode: "verify", oid: "a".repeat(40)}, {mode: "refs"}]) {
   assert.ok(cmd)
   const denial = {_tag: "Permission.BlockedError", permission: "shell", resources: [cmd],
     rules: [{action: "shell", resource: cmd, effect: "deny"}]}
-  assert.equal(isShellBlock(denial, cmd), true)
+  const wrap = error => ({_tag: "Tool.Error", error})
+  assert.equal(isShellBlock(wrap(denial), cmd), true)
+  assert.equal(isShellBlock(denial, cmd), false)
   for (const other of [new Error("Permission denied: shell"), {...denial, _tag: "Permission.DeclinedError"},
     {...denial, permission: "git_revision"}, {...denial, resources: ["other"]},
     {...denial, resources: [cmd, cmd]}, {...denial, rules: []},
     {...denial, rules: [{...denial.rules[0], effect: "ask"}]}])
-    assert.equal(isShellBlock(other, cmd), false)
+    assert.equal(isShellBlock(wrap(other), cmd), false)
   const call = {tool: "git_revision", input}
   // Без активной проверки внутри исполнителя совпадение строки недостаточно.
   for (const effect of ["deny", "ask", "allow"])
