@@ -206,6 +206,8 @@ def environment(key):
                OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
                GIT_CONFIG_GLOBAL=ROOT / "tools/gitconfig", GIT_OPTIONAL_LOCKS="0",
                AGENT_TOOLCHAIN_DATA_DIR=data / "toolchain")
+    if SINGLE:
+        env["PAIR_SINGLE"] = "1"
     if GIT_PATH:
         git = Path((ROOT / "tools/git.txt").read_text(encoding="utf-8"))
         if not git.is_absolute() or git.name.lower() != "git.exe" or not git.is_file():
@@ -387,7 +389,7 @@ def observe(key, job):
                 active.append(pid)
         finally:
             release(process)
-    if found != 1:
+    if found < 1 or SINGLE and found != 1:
         raise ValueError("image")
     emit(slot=key, opencode=found, processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
     return active
@@ -564,7 +566,10 @@ if __name__ == "__main__":
             raise ValueError("overlap")
         emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER, git_on_path=GIT_PATH)
         passed = True
-        for keys in [("one",)]:
+        SINGLE = (ROOT / "control/suite").read_text(encoding="ascii") != "legacy"
+        groups = [("one",)] if SINGLE else [
+            ("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]
+        for keys in groups:
             try:
                 passed = test(keys) and passed
             except Exception as exc:

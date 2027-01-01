@@ -5,6 +5,11 @@ on:
       - 'tests/windows_parallel/**'
       - '.github/workflows/windows-parallel.yml'
   workflow_dispatch:
+    inputs:
+      legacy:
+        description: 'Отдельное воспроизведение матрицы №86 после приёмки изоляции'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -14,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [control_server_git, restricted_server_git]
+        mode: ${{ fromJSON(inputs.legacy && '["control","restricted","container","restricted_log","control_server","restricted_server","control_server_git","restricted_server_git"]' || '["control_server_git","restricted_server_git"]') }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -37,4 +42,4 @@ jobs:
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad') { throw 'Неверная сумма архива' }
           Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'pair-bin')
       - name: Сравнить одноразовые запуски
-        run: python -I -B -X utf8 tests/windows_parallel/run.py ${{ matrix.mode }}
+        run: python -I -B -X utf8 tests/windows_parallel/run.py ${{ matrix.mode }} ${{ inputs.legacy && 'legacy' || 'single' }}

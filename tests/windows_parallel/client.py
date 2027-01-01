@@ -185,6 +185,25 @@ def observe_server(preview):
         DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
 
 
+def pipe_check(mask):
+    """Проверить открытие только собственного временного канала с масками вывода libuv."""
+    name = r"\\.\pipe\PairCheck-" + os.urandom(16).hex()
+    try:
+        # FIRST_PIPE_INSTANCE, OVERLAPPED, INBOUND.
+        server = _winapi.CreateNamedPipe(name, 0x40080001 | mask, 0, 1, 65536, 65536, 0, 0)
+    except OSError as exc:
+        return -exc.winerror
+    try:
+        # Вывод дочернего процесса. GENERIC_WRITE и FILE_READ_ATTRIBUTES.
+        client = _winapi.CreateFile(name, 0x40000080 | mask, 0, 0, 3, 0, 0)
+        _winapi.CloseHandle(client)
+        return 0
+    except OSError as exc:
+        return exc.winerror
+    finally:
+        _winapi.CloseHandle(server)
+
+
 def client():
     details = {"tty": int(sys.stdin.isatty() and sys.stdout.isatty()), "owner": test_file(ROOT / "owner.txt"),
                "exe_write": test_file(BIN, True), "own": test_file(DATA / "secret")}
@@ -226,6 +245,18 @@ def client():
                                            if t in p.stderr.lower()]
         except OSError as exc:
             details[label] = -exc.winerror
+    if os.getenv("PAIR_SINGLE") == "1":
+        details["pipe"] = pipe_check(0)
+        details["pipe_dac"] = pipe_check(0x40000)
+        for label, flags in (("visible", 0), ("hidden", subprocess.CREATE_NO_WINDOW)):
+            try:
+                result = subprocess.run([git, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+                                        cwd=WORK, stdin=subprocess.DEVNULL, capture_output=True,
+                                        creationflags=flags, timeout=10)
+                details[label] = result.returncode
+                details[label + "_ownership"] = int(b"dubious ownership" in result.stderr.lower())
+            except OSError as exc:
+                details[label] = -exc.winerror
     try:
         import ctypes
         details["ctypes"] = 1
