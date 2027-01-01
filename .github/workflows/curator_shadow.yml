@@ -33,6 +33,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - run: python -I -B -m unittest discover -s tests -p test_curator_shadow.py
       - name: Check archive and compare private server runs
         env:
           HEAD_REV: ${{ github.event.pull_request.head.sha }}

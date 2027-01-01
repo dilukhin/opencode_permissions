@@ -1,5 +1,5 @@
 """OP95-WIN-01. Only this fixture owns the API. No observer runs with a live server."""
-import hashlib
+import secrets
 import json
 from pathlib import Path
 import subprocess
@@ -32,7 +32,7 @@ def require(ok, reason):
 
 @contextmanager
 def model(tool):
-    calls = []
+    calls, references = [], []
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -51,6 +51,12 @@ def model(tool):
                 self.send_error(400)
                 return
             if results:
+                content = json.dumps(results[0].get("content", ""))
+                wanted = [references[i//2]] if tool == "read" else list(ANSWERS.values())
+                if not all(word in content for word in wanted):
+                    calls.append("wrong_result")
+                    self.send_error(400)
+                    return
                 delta, reason = {"content": "Fixture complete."}, "stop"
             else:
                 delta = {"tool_calls": [{"index": 0, "id": f"call_{i}", "type": "function",
@@ -75,7 +81,7 @@ def model(tool):
                 "npm": "@ai-sdk/openai-compatible", "name": "OP95",
                 "options": {"baseURL": f"http://127.0.0.1:{server.server_port}/v1", "apiKey": "fixture"},
                 "models": {"fixture": {"name": "Fixture", "limit": {"context": 32000, "output": 2000}}},
-            }}, calls
+            }}, calls, references
         finally:
             server.shutdown()
             thread.join()
@@ -108,7 +114,7 @@ def session_task(api, project, tool, marker, seen, record):
                                           "resources": ["protected.env"]})["data"]
         require(row["effect"] == "deny", "decision only")
         empty()
-        record("deny", None)
+        record("deny", None, session, {})
         return ("deny", None, 0, 0)
 
     api(route + "/prompt", {"text": "Run the fixture task."})
@@ -147,9 +153,11 @@ def session_task(api, project, tool, marker, seen, record):
                 check_form(item, session, source)
                 answered = source
                 body = {"answer": ANSWERS}
-            record("open", key)
+            record("open", key, session, source)
             api(f"{route}/{kind}/{item['id']}/reply", body)
-            record("closed", key)
+            require(not any(row["id"] == item["id"] for row in api(f"{route}/{kind}")["data"]),
+                    "request still pending after reply")
+            record("closed", key, session, source)
         if idle:
             require(idle[0]["outcome"] == "succeeded" and state["status"] == "completed", "task failed")
             require(any(m != mid and p["type"] == "text" and p["text"] == "Fixture complete."
@@ -160,7 +168,7 @@ def session_task(api, project, tool, marker, seen, record):
                 require(source == answered == asked and state["metadata"]["answers"] ==
                         [[value] for value in ANSWERS.values()], "wrong form answers")
             empty()
-            record("done", None)
+            record("done", None, session, source)
             return ("verified", 1, int(asked is not None), int(answered is not None))
         time.sleep(0.1)
     raise TimeoutError("no terminal evidence")
@@ -168,9 +176,10 @@ def session_task(api, project, tool, marker, seen, record):
 
 def run(version, binary):
     controls, recordings = {}, []
+    aliases, expected, markers = {}, [], {}
     for index, variant in enumerate("ABBA"):
         for tool in ("read", "question", "deny"):
-            with tempfile.TemporaryDirectory(prefix="op95-") as tmp, model(tool) as (provider, calls):
+            with tempfile.TemporaryDirectory(prefix="op95-") as tmp, model(tool) as (provider, calls, references):
                 root = Path(tmp).resolve()
                 project = root / "project"
                 project.mkdir()
@@ -182,29 +191,36 @@ def run(version, binary):
                 conf.write_text(config, encoding="utf-8")
                 cli = subprocess.check_output([binary, "--version"], env=env, cwd=project, text=True, timeout=20)
                 require(cli.strip().removeprefix("opencode ").removeprefix("v") == version, "binary version")
-                marker = hashlib.sha256(f"OP95-{version}-{tool}".encode()).hexdigest()[:20]
                 sample = project / "sample.txt"
-                sample.write_bytes(marker.encode())
                 seen = set()
                 print(f"OP95 start {version} {index} {variant} {tool}", flush=True)
                 with private_server(binary, project, env) as api:
                     wait_for_agent(api, project, "legacy")
                     for phase in ("first", "repeat"):
-                        rows, aliases = [], {}
+                        pair = (index // 2, tool, phase)
+                        marker = markers.setdefault(pair, secrets.token_hex(12))
+                        references.append(marker)
+                        sample.write_bytes(marker.encode())
+                        rows = []
 
-                        def record(event, key):
+                        def record(event, key, session, source):
                             if variant == "B":
                                 kind = key[0] if key else "task"
-                                rows.append((event, kind, aliases.setdefault(key, len(aliases))))
+                                def alias(group, value):
+                                    return aliases.setdefault((index, tool, group, value), len(aliases) + 1)
+                                rows.append((event, kind, alias(kind, key), alias("session", session),
+                                             alias("message", source.get("messageID")) if source else 0,
+                                             alias("part", source.get("id")) if source else 0))
 
                         start = time.monotonic()
                         result = session_task(api, project, tool, marker, seen, record)
                         require(calls == ([] if tool == "deny" else
                                           ["tool_calls", "stop"] * (1 if phase == "first" else 2)), "model rounds")
-                        pair = (index // 2, tool, phase)
                         require(controls.setdefault(pair, result) == result, "different outcomes")
                         if variant == "B":
-                            recordings.append(rows)
+                            recordings.append((tool, tuple(rows)))
+                            expected.append(1 + 2 * (result[2] + result[3]))
+                        require(sample.read_bytes() == marker.encode(), "sample changed")
                         print(json.dumps(dict(version=version, run=index, variant=variant, case=tool, phase=phase,
                                               outcome=result[0], completed_calls=result[1], once=result[2],
                                               forms=result[3], ms=round(1000*(time.monotonic()-start)),
@@ -212,10 +228,14 @@ def run(version, binary):
                 require(conf.read_text(encoding="utf-8") == config and sample.read_bytes() == marker.encode(),
                         "fixture changed")
     require(len(controls) == len(recordings) == 12, "incomplete comparison")
-    return recordings
+    return recordings, expected
 
 
 if __name__ == "__main__":
     require(__debug__ and sys.argv[1] in ("2.4.6", "2.7.0"), "unsupported configuration")
-    traces = run(sys.argv[1], Path(sys.argv[2]).resolve(strict=True))
-    print("OP95 verified 24 results, 12 paired records")
+    traces, expected = run(sys.argv[1], Path(sys.argv[2]).resolve(strict=True))
+    sys.path.insert(0, str(HERE))
+    from verify import synthetic, verify_live
+    print(json.dumps({"operation": "OP95-WIN-01", "version": sys.argv[1], "results": 24, "pairs": 12,
+                      "settled": verify_live(traces, expected), "synthetic": synthetic(), "ui": None,
+                      "cost_live_model": None, "verdict": "PASS"}))
