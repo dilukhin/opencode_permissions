@@ -64,9 +64,11 @@ jobs:
           curl --fail --location --retry 2 -o "$archive" "https://github.com/anomalyco/opencode/releases/download/v$VERSION/$archive"
           echo "$digest  $archive" | sha256sum --check
           if [[ "$RUNNER_OS" == Windows ]]; then python -m zipfile -e "$archive" .; else tar -xzf "$archive"; fi
+          if [[ "$VERSION" == 2.4.6 ]]; then
+            python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_scope.py" --binary "./$binary"
+          fi
           python "$GITHUB_WORKSPACE/tests/trusted_project_v2/runtime.py" --binary "./$binary" --version "$VERSION"
           if [[ "$VERSION" == 2.4.6 ]]; then
             python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_trial.py" --binary "./$binary"
             python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_trial.py" --binary "./$binary" --controls
-            python "$GITHUB_WORKSPACE/tests/trusted_project_v2/question_scope.py" --binary "./$binary"
           fi

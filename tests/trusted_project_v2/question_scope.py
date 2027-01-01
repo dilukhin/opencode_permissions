@@ -95,7 +95,7 @@ def init_nested(directory, env):
                    check=True, timeout=15)
 
 
-def snapshot(binary, project, env, rounds, phase, label):
+def snapshot(binary, project, env, rounds, phase, label, child_config):
     directories = {"parent": project, "existing": project / "existing", "new": project / "new",
                    "neighbor": project.parent / "neighbor"}
     result = {}
@@ -106,6 +106,7 @@ def snapshot(binary, project, env, rounds, phase, label):
                     continue
                 if phase == "added":
                     init_nested(directory, env)
+                    write_config(directory / "opencode.json", child_config)
             wait_for_agent(api, directory, "legacy")
             for agent in AGENTS:
                 result[location, agent] = probe(api, directory, agent, rounds)
@@ -118,32 +119,49 @@ def exercise(binary, direction, syntax, effect):
     label = f"{direction}/{syntax}/{effect}"
     report(w2=label, phase="start")
     baseline, local = profiles(direction, syntax, effect)
+    # Opposite of the inherited rule. A no-op or unread child config must
+    # not pass as evidence for the policy of a newly created repository.
+    child_effect = "ask" if effect == "deny" else "deny"
+    _, child_config = profiles("global_build", syntax, child_effect)
     with question_model([QUESTIONS], [ANSWERS], allow_hidden=True) as (provider, rounds), \
             prepared_fixture(binary, baseline, provider, local) as (project, env):
         init_nested(project / "existing", env)
+        write_config(project / "existing" / "opencode.json", child_config)
         (project.parent / "neighbor").mkdir()
         global_build = direction == "global_build"
         target = (Path(env["XDG_CONFIG_HOME"]) / "opencode" if global_build else project) / "opencode.json"
         original = target.read_bytes() if target.exists() else None
-        before = snapshot(binary, project, env, rounds, "before", label)
+
+        def capture(phase):
+            observed = snapshot(binary, project, env, rounds, phase, label, child_config)
+            for loc in ("existing", "new"):
+                if (loc, "general") in observed:
+                    check(json.loads((project / loc / "opencode.json").read_bytes()) == child_config,
+                          "Child rule file changed")
+                    check(observed[loc, "general"][0] == child_effect, "Child rule not active")
+            return observed
+
+        before = capture("before")
         for (location, agent), (decision, _, _) in before.items():
             if agent == "fixture-reviewer":
                 check(decision == "deny", "Reviewer rule not active")
             else:
                 expected = "ask" if global_build and location == "neighbor" else effect
+                if location == "existing":
+                    expected = child_effect
                 check(decision == expected, "Common rule not active")
         if original is not None:
             check(target.read_bytes() == original, "Baseline changed")
             target.unlink()
         candidate = add_build(json.loads(original) if original is not None else {})
         write_config(target, candidate)
-        added = snapshot(binary, project, env, rounds, "added", label)
+        added = capture("added")
         check(json.loads(target.read_bytes()) == candidate, "Candidate changed")
         target.unlink()
         if original is not None:
             with target.open("xb") as file:
                 file.write(original)
-        restored = snapshot(binary, project, env, rounds, "restored", label)
+        restored = capture("restored")
         check((target.read_bytes() if target.exists() else None) == original, "Configuration not restored")
         for agent in AGENTS:
             # There was no new repository before the addition. Use the existing
@@ -151,10 +169,14 @@ def exercise(binary, direction, syntax, effect):
             before["new", agent] = before["existing", agent]
         check(restored == before, "Restoration mismatch")
         changes = {key for key, value in before.items() if added[key] != value}
-        expected = {(loc, "build") for loc in LOCATIONS if loc != "neighbor" or global_build}
-        check(changes == expected and all(added[key] == ("allow", 0, 1) for key in changes),
+        expected = {("parent", "build")}
+        if global_build:
+            expected.add(("neighbor", "build"))
+        check(changes - {("existing", "build"), ("new", "build")} == expected
+              and all(added[key] == ("allow", 0, 1) for key in changes),
               "Precedence changed, review eligibility separately")
         report(w2=label, phase="summary", restored=True, evidence="PASS", eligibility="BLOCKED",
+               child_rule=child_effect, new_build=added["new", "build"][0],
                lost_explicit=sorted(loc for loc, _ in changes if loc != "neighbor"),
                neighbor_changed=("neighbor", "build") in changes)
 
