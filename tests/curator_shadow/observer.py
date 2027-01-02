@@ -55,8 +55,8 @@ def identifiers(k, b):
     # equal to an existing alias, so reject them before any dictionary lookup.
     values = (k.server, k.generation, k.project, k.session, k.request, b.job, b.operation,
               b.attempt, b.route, b.model, b.policy, b.message, b.part, b.audience)
-    return (all(type(v) is int and v >= 0 for v in values) and type(b.scoped) is bool
-            and type(b.complete) is bool)
+    return (type(b.resources) is tuple and type(b.scoped) is bool and type(b.complete) is bool
+            and all(type(v) is int and v >= 0 for v in values + b.resources))
 
 
 def bound(event):

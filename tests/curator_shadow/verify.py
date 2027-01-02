@@ -13,8 +13,8 @@ def check(ok, reason):
 
 
 def audit(events, expected_count, expected, number):
-    check(len(events) == expected_count, "missing event")
-    check(all(row.sequence == i for i, row in enumerate(events, 1)), "delivery sequence")
+    check(type(expected_count) is int and len(events) == expected_count, "missing event")
+    check(all(type(row.sequence) is int and row.sequence == i for i, row in enumerate(events, 1)), "delivery sequence")
     elapsed = []
     for mode in (False, True):
         start = perf_counter_ns()
@@ -69,9 +69,13 @@ def verify_live(recordings, counts):
     count = 0
     for number, (pair, rows) in enumerate(recordings):
         tool = ("read", "question", "deny")[(number // 2) % 3]
-        check(pair == (number//6, tool, ("first", "repeat")[number % 2]), "substituted session")
+        check(pair == (number//6, tool, ("first", "repeat")[number % 2]) and type(pair[0]) is int,
+              "substituted session")
         expected = 5 if tool == "question" else 1
-        check(len(rows) == counts[number] == expected, "observation gap")
+        check(type(counts[number]) is int and len(rows) == counts[number] == expected, "observation gap")
+        for row in rows:
+            check(len(row) == 7 and all(type(row[i]) is int and row[i] >= 0 for i in (0, 3, 4, 5, 6)),
+                  "invalid numeric alias")
         identity = number + 1
         session, message, part = rows[0][4:]
         check(session > 0 and session not in sessions, "repeated session alias")

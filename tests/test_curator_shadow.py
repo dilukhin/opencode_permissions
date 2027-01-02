@@ -68,6 +68,19 @@ class ShadowTest(unittest.TestCase):
         counts = [len(rows) for _, rows in traces]
         self.assertEqual(verify_live(traces, counts), 8)
         pair, q = traces[2]
+        for index in (0, 3, 4, 5, 6):
+            row = list(q[1])
+            row[index] = float(row[index])
+            with self.assertRaisesRegex(AssertionError, "invalid numeric alias"):
+                verify_live(traces[:2] + [(pair, [q[0], tuple(row), *q[2:]])] + traces[3:], counts)
+        for index in (1, 3):
+            row = list(q[index])
+            row[3] = bool(row[3])
+            faulty = q[:index] + [tuple(row)] + q[index+1:]
+            with self.assertRaisesRegex(AssertionError, "invalid numeric alias"):
+                verify_live(traces[:2] + [(pair, faulty)] + traces[3:], counts)
+        with self.assertRaisesRegex(AssertionError, "delivery sequence"):
+            audit((Event("closed", sequence=True),), 1, {"closed": {Key()}}, 1)
         with self.assertRaisesRegex(AssertionError, "substituted session"):
             verify_live(traces[:2] + [traces[3], traces[2]] + traces[4:], counts)
         for faulty in [q[:-1], list(reversed(q)), q[:1]+[(2, "closed", "permission", 1, 3, 5, 6)]+q[2:],
@@ -182,3 +195,11 @@ class ShadowTest(unittest.TestCase):
             state = replay((Event("open"), Event("disconnect"), *events), True)
             self.assertFalse(state.outcomes or state.recovered)
             self.assertEqual(state.conflicts, {Key()})
+
+    def test_resource_aliases_are_also_typed(self):
+        start = Event("open", binding=Binding(resources=(1,)))
+        for resources in ((True,), (1.0,), [1], (-1,)):
+            forged = Event("refusal_confirmed", binding=Binding(resources=resources))
+            state = replay((start, forged), True)
+            self.assertFalse(state.outcomes or state.conflicts)
+            self.assertEqual(state.signals, {start.key})
