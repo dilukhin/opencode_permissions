@@ -254,12 +254,14 @@ def single_result(events, mode):
                  and observation.get("repo_saved") == observation.get("repo") == 500
                  and observation.get("repo_deleted") is None
                  and tools.get("own_repo") == 0 and tools.get("own_root") == 1)
+    decisions = [e for e in events if "calls" in e or "state" in e]
     complete = (events[0].get("mode") == ("restricted" if restricted else "control")
                 and events[0].get("dedicated") is dedicated and events[0]["private_server"]
                 and events[0]["git_on_path"] and events[0]["overlap_refused"]
                 and any(e.get("startup") == ["one"] and e.get("native_overlap") for e in events)
                 and any(e.get("group") == ["one"] and e.get("simultaneous") for e in events)
-                and [e for e in events if "calls" in e] == [dict(slot="one", calls=1, state="complete")]
+                and decisions == [dict(slot="one", calls=1, state="complete")]
+                and type(decisions[0]["calls"]) is int
                 and [e["opencode"] for e in events if "opencode" in e] == [1, 1]
                 and row["start"] and row["ready"] and row["blocked"] and row["success"]
                 and not row["diagnostic"] and row["active"] == row["rc"] == 0

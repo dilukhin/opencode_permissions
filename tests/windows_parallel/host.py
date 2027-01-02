@@ -607,11 +607,13 @@ if __name__ == "__main__":
         if not current_sid().startswith("S-1-5-80-") or not os.getenv("PAIR_TEST", "").startswith("PairTest"):
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
-        SINGLE = (ROOT / "control/suite").read_text(encoding="ascii") == "single"
-        DEDICATED = SINGLE and MODE == "dedicated_server_git"
+        suite = (ROOT / "control/suite").read_text(encoding="ascii")
+        SINGLE = suite == "single"
+        DEDICATED = MODE == "dedicated_server_git"
+        if suite not in ("single", "legacy") or DEDICATED and not SINGLE:
+            raise RuntimeError("suite")
         if DEDICATED:
             MODE = "restricted_server_git"
-        if DEDICATED:
             # Запретить клиенту открывать процесс координатора, в том числе как владельцу.
             acl = "D:P(D;;GA;;;RC)(D;;WDWO;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)"
             sd = ptr()
