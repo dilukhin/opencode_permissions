@@ -3,14 +3,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import permutations
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from curator_ui.routing import Connection, Node, Request
-    from curator_ui.terminal_fixture import indicators, matches, PROMPT
+    from curator_ui.terminal_fixture import indicators, matches, pane, PROMPT
 finally:
     sys.path.pop(0)
 
@@ -294,11 +297,10 @@ class ClientTest(unittest.TestCase):
 
 class TerminalTest(unittest.TestCase):
     def test_native_markers_must_share_a_single_screen(self):
-        rows = (PROMPT, "Permission required", "Read sample.txt", "Allow once", "Reject")
-        for size in (rows, (*rows, "Always allow")):
-            frame = indicators("\n".join(size))
-            self.assertTrue(matches(frame, True))
-            self.assertFalse(matches(frame, False))
+        rows = (PROMPT, "Permission required", "Read sample.txt", "Allow once", "Reject", "Always allow")
+        frame = indicators("\n".join(rows))
+        self.assertTrue(matches(frame, True))
+        self.assertFalse(matches(frame, False))
         for dropped in rows:
             frame = indicators("\n".join(x for x in rows if x != dropped))
             self.assertFalse(matches(frame, True))
@@ -309,3 +311,26 @@ class TerminalTest(unittest.TestCase):
         self.assertTrue(matches(indicators(PROMPT + "\nRejected by user\nsample.txt"), False))
         self.assertFalse(matches(indicators(PROMPT + "\nAllow once"), False))
         self.assertFalse(matches(indicators(PROMPT + "\nAlways allow"), False))
+
+    def test_partial_terminal_start_cleanup_preserves_original_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            socket = Path(root) / "ui.sock"
+
+            def fail(command, **options):
+                self.assertEqual(command[:3], ["tmux", "-S", str(socket)])
+                if "new-session" in command:
+                    socket.touch(exist_ok=False)
+                    raise subprocess.TimeoutExpired(command, 5)
+                self.assertIn("kill-server", command)
+                raise subprocess.CalledProcessError(1, command)
+
+            with patch("curator_ui.terminal_fixture.subprocess.run", side_effect=fail) as runner:
+                with self.assertRaises(subprocess.TimeoutExpired) as failure:
+                    with pane("fixture", Path(root) / "project", {}, "local", "session"):
+                        self.fail("unexpected attach")
+                self.assertEqual(runner.call_count, 2)
+                self.assertIn("Private tmux cleanup failed", failure.exception.__notes__)
+                with self.assertRaisesRegex(RuntimeError, "fresh terminal socket"):
+                    with pane("fixture", Path(root) / "project", {}, "local", "session"):
+                        self.fail("reused socket")
+                self.assertEqual(runner.call_count, 2)

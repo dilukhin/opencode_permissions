@@ -6,6 +6,7 @@ import json
 import re
 import secrets
 import subprocess
+import sys
 import time
 
 PROMPT = "Read the sample."
@@ -23,8 +24,7 @@ def matches(frame, panel):
         return False
     if not panel:
         return not any(frame[label] for label in LABELS)
-    return (frame["sample"] and all(frame[key] == 1 for key in LABELS[:3])
-            and frame["Always allow"] <= 1)
+    return frame["sample"] and all(frame[key] == 1 for key in LABELS)
 
 
 @contextmanager
@@ -41,9 +41,6 @@ def pane(binary, project, env, base, session):
             check=True, timeout=5,
         ).stdout.decode("utf-8", errors="replace")
 
-    tmux("new-session", "-d", "-x", "160", "-y", "48", "-s", "probe",
-         str(binary), "--server", base, "--session", session)
-
     def observe(phase, *, panel):
         deadline = time.monotonic() + (8 if phase == "barrier" else 20)
         frame = None
@@ -58,10 +55,19 @@ def pane(binary, project, env, base, session):
         raise AssertionError(f"unexpected screen at {phase}: {frame}")
 
     try:
+        tmux("new-session", "-d", "-x", "160", "-y", "48", "-s", "probe",
+             str(binary), "--server", base, "--session", session)
         yield observe
     finally:
-        if socket.exists():
-            tmux("kill-server")
+        # Even a client timeout during startup may leave the private server alive.
+        failure = sys.exception()
+        try:
+            if socket.exists():
+                tmux("kill-server")
+        except (OSError, subprocess.SubprocessError):
+            if failure is None:
+                raise
+            failure.add_note("Private tmux cleanup failed")
 
 
 @contextmanager

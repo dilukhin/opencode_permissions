@@ -100,7 +100,10 @@ def exercise(api, root, project, attach=None):
         until(lambda: any(m["type"] == "idle" for m in messages()))
         parts = [p for m in messages() if m["type"] == "assistant" for p in m["content"] if p["type"] == "tool"]
         check(len(parts) == 1 and parts[0]["id"] == part["id"] and
-              parts[0]["state"]["status"] == "error", "missing terminal refusal")
+              parts[0]["state"]["status"] == "error", "missing tool error after reject")
+        error = parts[0]["state"]["error"]
+        check(error["type"] == "aborted" and error["message"] == "The user declined this tool call",
+              "unexpected error instead of the native rejection")
         if observe:
             observe("rejected", panel=False)
         check(trace() == inside + ["returned-ask"], "extra tool or check after rejection")
