@@ -88,3 +88,53 @@ def register(name, image, account, secret):
         adv.CloseServiceHandle(W.HANDLE(handle))
     finally:
         adv.CloseServiceHandle(manager)
+
+
+def verify_marker(path, user, group):
+    """Read the actual client file once, without changing its owner or permissions."""
+    import msvcrt
+    adv = C.WinDLL("advapi32", use_last_error=True)
+    free = C.WinDLL("kernel32").LocalFree
+
+    def sid_text(sid):
+        text = W.LPWSTR()
+        if not adv.ConvertSidToStringSidW(sid, C.byref(text)):
+            raise C.WinError(C.get_last_error())
+        try:
+            return text.value
+        finally:
+            free(C.cast(text, C.c_void_p))
+
+    # The runner reads the file only after the client exits and the Job is empty.
+    for entry in (path.parent.parent, path.parent, path):
+        if entry.lstat().st_file_attributes & 0x400:
+            raise RuntimeError("marker reparse point")
+    with path.open("rb") as stream:
+        info = os.fstat(stream.fileno())
+        if info.st_nlink != 1 or info.st_size != 0:
+            raise RuntimeError("unexpected marker")
+        handle = W.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+        owner, acl, descriptor = C.c_void_p(), C.c_void_p(), C.c_void_p()
+        # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+        check(adv.GetSecurityInfo(handle, 1, 5, C.byref(owner), None, C.byref(acl), None,
+                                  C.byref(descriptor)))
+        try:
+            if not owner or sid_text(owner) != group or not acl or not adv.IsValidAcl(acl):
+                raise RuntimeError("marker owner or DACL")
+            count = C.c_ushort.from_address(acl.value + 4).value
+            grants = set()
+            for i in range(count):
+                ace = C.c_void_p()
+                if not adv.GetAce(acl, i, C.byref(ace)):
+                    raise C.WinError(C.get_last_error())
+                # Only active ACCESS_ALLOWED_ACE records in this inherited DACL.
+                if (C.c_ubyte.from_address(ace.value).value != 0
+                        or C.c_ubyte.from_address(ace.value + 1).value & 8
+                        or not W.DWORD.from_address(ace.value + 4).value):
+                    raise RuntimeError("marker ACE")
+                grants.add(sid_text(C.c_void_p(ace.value + 8)))
+            if user in grants or grants != {group, "S-1-5-18", "S-1-5-32-544"}:
+                raise RuntimeError("marker principals")
+        finally:
+            free(descriptor)
+    print("client_marker_owner_and_dacl_verified", flush=True)

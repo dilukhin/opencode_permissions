@@ -420,6 +420,9 @@ def main(mode, suite):
             (root / "control/suite").write_text(suite, encoding="ascii")
             if shared:
                 other_user, other_group = witness(root, system, sc, login, secret, fixture_account.register)
+                marker = root / "one/data/start"
+                if os.path.lexists(marker):
+                    raise RuntimeError("marker exists before client")
             initial = intact(root, image) if mode == "dedicated_server_git" or shared else None
             evaluate_result = single_result if suite == "single" else evaluate
             print("shared_exe_bytes", size, flush=True)
@@ -452,6 +455,8 @@ def main(mode, suite):
                                         and group != other_group and (root / "witness.txt").read_bytes() == b"sample"):
                                     raise RuntimeError("service identities")
                                 print("same_user_distinct_services_verified", flush=True)
+                                if event.get("functional") is True:
+                                    fixture_account.verify_marker(marker, user, group)
                             return 0 if evaluate_result(events, mode) else 1
                     seen = len(lines)
                 time.sleep(.25)
