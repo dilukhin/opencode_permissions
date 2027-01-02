@@ -1,0 +1,52 @@
+name: OP95 Windows permission UI probe
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/curator_ui.yml'
+      - 'tests/curator_ui/**'
+      - 'tests/test_curator_ui.py'
+      - 'docs/curator_ui_ru.md'
+permissions:
+  contents: read
+jobs:
+  trial:
+    runs-on: windows-2022
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: '2.4.6'
+            digest: a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad
+          - version: '2.7.0'
+            digest: f4c6984bf4c2a1992ddaba521ffb6d2010928257b625a73c503f7f793c0dd7fa
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: dilukhin/agent-toolchain
+          ref: b8689dc35f6198f1567406b4200db8549325fda8
+          path: downstream
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -I -B -m unittest discover -s tests -p test_curator_ui.py
+      - name: Check archive and probe evaluation order
+        env:
+          HEAD_REV: ${{ github.event.pull_request.head.sha }}
+          VERSION: ${{ matrix.version }}
+          DIGEST: ${{ matrix.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "head=$HEAD_REV checkout=$GITHUB_SHA version=$VERSION sha256=$DIGEST"
+          work="$(mktemp -d)"
+          cd "$work"
+          curl -fsSL --retry 2 -o release.zip "https://github.com/anomalyco/opencode/releases/download/v$VERSION/opencode-windows-x64.zip"
+          echo "$DIGEST  release.zip" | sha256sum --check
+          python -m zipfile -e release.zip .
+          sha256sum opencode.exe
+          python -I -B "$GITHUB_WORKSPACE/tests/curator_ui/probe.py" "$VERSION" ./opencode.exe
