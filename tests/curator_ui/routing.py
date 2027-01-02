@@ -154,8 +154,9 @@ class _Stop:
         # model below selects the permitted action set. Client buttons confer nothing.
         with self.lock:
             self._refresh()
-            if (not isinstance(card, Card) or not card.request.valid() or self.request != card.request or
-                    self.revision != card.revision or self.state != card.state):
+            if (type(card) is not Card or type(card.request) is not Request or not card.request.valid()
+                    or self.request != card.request or type(card.revision) is not int
+                    or self.revision != card.revision or self.state != card.state):
                 return False
             if actor == "service":
                 if action == "accept" and self.state == "queued":

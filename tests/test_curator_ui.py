@@ -226,3 +226,18 @@ class ClientTest(unittest.TestCase):
             self.assertIsNone(self.attach(unbound))
             self.assertFalse(item.act(before, "curator", "once"))
             self.assertEqual(self.attach().card().state, "revoked")
+
+    def test_bad_card_types_are_refused_without_side_effects(self):
+        item = self.attach()
+        original = item.card()
+        for bad in (None, replace(original, request=None),
+                    replace(original, request=replace(REQUEST, generation=True)),
+                    replace(original, request=replace(REQUEST, attempt=0)),
+                    replace(original, revision=True), replace(original, revision=1.0)):
+            self.assertFalse(item.act(bad, "service", "accept"))
+            self.assertEqual(item.card(), original)
+        self.assertTrue(item.act(original, "service", "accept"))
+        current = item.card()
+        self.assertFalse(item.act(replace(current, revision=2.0), "curator", "once"))
+        self.assertEqual(item.card(), current)
+        self.assertIsNone(item.answer)
