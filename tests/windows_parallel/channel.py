@@ -95,7 +95,7 @@ def address(key):
 
 class Request:
     """Решение задаёт только координатор. Единственный эффект — счётчик имитации status."""
-    def __init__(self, process, job, key, project, user, sid):
+    def __init__(self, process, job, key, project, user, sid, dedicated=False):
         self.process, self.job, self.key = process, job, key
         self.project = project
         self.identity = self.bound()
@@ -103,8 +103,9 @@ class Request:
         self.valid = True
         self.deadline = time.monotonic() + 120
         self.lock = threading.Lock()
-        account = f"(A;;GA;;;{user})" if user else ""
-        acl = f"D:P(A;;GA;;;SY){account}(A;;0x{CLIENT_ACCESS:x};;;{sid})"
+        acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{user})(A;;0x{CLIENT_ACCESS:x};;;{sid})"
+        if dedicated:
+            acl = f"D:P(D;;WDWO;;;OW)(A;;GA;;;SY)(A;;0x{CLIENT_ACCESS:x};;;{user})"
         descriptor = C.c_void_p()
         checked(security_descriptor(acl, 1, C.byref(descriptor), None))
         try:

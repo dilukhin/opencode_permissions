@@ -161,7 +161,7 @@ def session_probe(api, fixture, sample):
             require(sample.read_text(encoding="utf-8") == "sample\n", 47)
         api(route, method="DELETE", timeout=6)
         result[name + "_deleted"] = 200
-    if os.getenv("PAIR_SCOPED") and result["repo"] == 200:
+    if os.getenv("PAIR_CONTROLLER") and result["repo"] == 200:
         verify_repository(api, DATA / "repo")
         verify_repository(api, WORK)
         result["git_verified"] = True
@@ -211,9 +211,7 @@ def pipe_acl(server):
     try:
         require(adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
             sd, 1, 4, c.byref(value), None), 52)
-        account = os.environ["PAIR_SERVICE"]
-        service = ";;;" + account + ")" in value.value or account == "S-1-5-19" and ";;;LS)" in value.value
-        return [int(service), int(";;;" + os.environ["PAIR_SID"] + ")" in value.value)]
+        return [int(";;;" + os.environ[key] + ")" in value.value) for key in ("PAIR_SERVICE", "PAIR_SID")]
     finally:
         if value:
             c.windll.kernel32.LocalFree(value)
@@ -225,8 +223,7 @@ def output_server(name, mask, explicit):
     attributes = None
     if explicit:
         # Только новый одноразовый канал и уже назначенные SID. Без прав посторонних.
-        keys = ("PAIR_SID",) if os.getenv("PAIR_SCOPED") else ("PAIR_SERVICE", "PAIR_SID")
-        acl = "D:P" + "".join("(A;;GA;;;" + os.environ[k] + ")" for k in keys)
+        acl = "D:P" + "".join("(A;;GA;;;" + os.environ[k] + ")" for k in ("PAIR_SERVICE", "PAIR_SID"))
         require(c.windll.advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             c.c_wchar_p(acl), 1, c.byref(sd), None), 53)
         attributes = (c.c_void_p * 3)(24, sd.value, 0)
@@ -273,7 +270,7 @@ def git_streams(git, cwd, reference):
         name = r"\\.\pipe\PairStream-" + os.urandom(16).hex()
         server = output_server(name, 0x40000, True)
         stack.callback(_winapi.CloseHandle, server)
-        require(pipe_acl(server) == ([0, 1] if os.getenv("PAIR_SCOPED") else [1, 1]), 57)
+        require(pipe_acl(server) == [1, 1], 57)
         # Дочернему процессу нужен только вывод. Не передаём управление DACL.
         writer = _winapi.CreateFile(name, 0x40000080, 0, 0, 3, 0, 0)
         try:
@@ -315,9 +312,19 @@ def git_streams(git, cwd, reference):
 def client():
     details = {"tty": int(sys.stdin.isatty() and sys.stdout.isatty()), "owner": test_file(ROOT / "owner.txt"),
                "exe_write": test_file(BIN, True), "own": test_file(DATA / "secret")}
-    if os.getenv("PAIR_SCOPED"):
+    if os.getenv("PAIR_CONTROLLER"):
         details["denied"] = [test_file(ROOT / path) for path in
                              ("control/suite", "control/events", "left/data/secret", "alpha/.git/HEAD")]
+        details["protected"] = []
+        for source in ("PAIR_CONTROLLER", "PAIR_HOST"):
+            for mask in (16, 64, 1, 0x40000, 0x1000):
+                try:
+                    handle = _winapi.OpenProcess(mask, False, int(os.environ[source]))
+                except OSError as exc:
+                    details["protected"].append(0 if exc.winerror == 5 else -1)
+                else:
+                    _winapi.CloseHandle(handle)
+                    details["protected"].append(1)
     (DATA / "start").touch()
     wait("peer")
     check_peer()
@@ -334,8 +341,9 @@ def client():
         details["git_found"] = int(bool(found) and Path(found).samefile(git))
         require(details["git_found"] == 1, 42)
     git_root = WORK / "source" if os.getenv("PAIR_PLAIN") else WORK
+    options = [] if os.getenv("PAIR_CONTROLLER") else ["-c", "safe.directory=" + git_root.as_posix()]
     for label, args in (("python", [sys.executable, "-I", "-B", "-S", "-c", "print(42)"]),
-                        ("git", [git, "-c", "safe.directory=" + git_root.as_posix(), "status", "--short", "--branch"])):
+                        ("git", [git, *options, "status", "--short", "--branch"])):
         try:
             p = subprocess.run(args, cwd=git_root if label == "git" else WORK, capture_output=True, timeout=12)
             details[label] = int(p.returncode == 0 and
@@ -372,7 +380,6 @@ def client():
         details["own_repo"] = direct.returncode
         details["own_root"] = int(direct.returncode == 0 and len(direct.stdout.splitlines()) == 3
                                   and own.samefile(os.fsdecode(direct.stdout.splitlines()[-1])))
-        (DATA / "tools").write_text(json.dumps(details))
         require(details["own_root"] == 1 and not direct.stderr, 56)
         details["bun_streams"] = git_streams(git, own, direct.stdout)
         for label, flags in (("visible", 0), ("hidden", subprocess.CREATE_NO_WINDOW)):
@@ -611,9 +618,6 @@ if __name__ == "__main__":
         client()
     except Exception as exc:
         import traceback
-        if isinstance(exc, ImportError):
-            terms = ("_ctypes", "DLL", "initialization", "denied", "not be found")
-            (DATA / "server_terms").write_text(json.dumps([[word.replace(" ", "_") for word in terms if word in str(exc)]]))
         frame = traceback.extract_tb(exc.__traceback__)[-1]
         print("CLIENT_", type(exc).__name__, frame.lineno, getattr(exc, "winerror", 0), flush=True)
         (DATA / "error").write_text(json.dumps({"line": frame.lineno, "module": Path(frame.filename).name, "error": type(exc).__name__,

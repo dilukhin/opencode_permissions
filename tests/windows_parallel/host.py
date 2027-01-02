@@ -139,20 +139,17 @@ def verify_default_acl(token, expected):
     buf, length = C.create_string_buffer(8192), dword()
     checked(token_info(token, 6, buf, len(buf), C.byref(length)))
     acl = ptr.from_buffer(buf)
-    allowed = {"S-1-5-18", expected}
-    if not SCOPED:
-        allowed.add(current_sid())
-    if not acl.value or C.c_ushort.from_address(acl.value + 4).value != len(allowed):
+    if not acl.value or C.c_ushort.from_address(acl.value + 4).value != 3:
         raise ValueError("default_dacl")
     get_ace = api(A, "GetAce", W.BOOL, ptr, dword, C.POINTER(ptr))
     granted = set()
-    for i in range(len(allowed)):
+    for i in range(3):
         ace = ptr()
         checked(get_ace(acl, i, C.byref(ace)))
         if C.c_ushort.from_address(ace.value).value or dword.from_address(ace.value + 4).value != 0x10000000:
             raise ValueError("default_ace")
         granted.add(sid_text(ptr(ace.value + 8)))
-    if granted != allowed:
+    if granted != {"S-1-5-18", current_sid(), expected}:
         raise ValueError("default_sids")
 
 
@@ -175,15 +172,11 @@ def verify(process, mode, expected):
                 verify_default_acl(token, expected)
             checked(token_info(token, 11, buf, len(buf), C.byref(length)))
             count = dword.from_buffer(buf).value
-            if count != 5:
+            if count != 5 + int(DEDICATED):
                 raise ValueError("count")
             restricted = {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}
-            if expected not in restricted or current_sid() in restricted:
+            if expected not in restricted or (current_sid() in restricted) != DEDICATED:
                 raise ValueError("restriction")
-            if SCOPED:
-                checked(token_info(token, 4, buf, len(buf), C.byref(length)))  # TokenOwner
-                if sid_text(ptr.from_buffer(buf)) != expected:
-                    raise ValueError("owner")
     finally:
         release(token)
 
@@ -240,8 +233,8 @@ def environment(key):
     if SINGLE:
         if PLAIN:
             env["PAIR_PLAIN"] = "1"
-        if SCOPED:
-            env["PAIR_SCOPED"] = "1"
+        if DEDICATED:
+            env["PAIR_CONTROLLER"] = os.environ["PAIR_CONTROLLER"]
         env["PAIR_SINGLE"] = "1"
         env["PAIR_SID"] = IDS[key]
         env["PAIR_SERVICE"] = current_sid()
@@ -263,8 +256,7 @@ def environment(key):
 
 def token_acl(token, sid):
     # Доступ к новым объектам получает сам экземпляр и его координатор.
-    account = "" if SCOPED else f"(A;;GA;;;{current_sid()})"
-    acl = f"D:P(A;;GA;;;SY){account}(A;;GA;;;{sid})"
+    acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{current_sid()})(A;;GA;;;{sid})"
     sd, dacl = ptr(), ptr()
     checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
     try:
@@ -272,13 +264,6 @@ def token_acl(token, sid):
         checked(read_acl(sd, C.byref(W.BOOL()), C.byref(dacl), C.byref(W.BOOL())))
         write = api(A, "SetTokenInformation", W.BOOL, handle, C.c_int, ptr, dword)
         checked(write(token, 6, C.byref(dacl), C.sizeof(dacl)))
-        if SCOPED:
-            owner = ptr()
-            checked(convert(sid, C.byref(owner)))
-            try:
-                checked(write(token, 4, C.byref(owner), C.sizeof(owner)))
-            finally:
-                local_free(owner)
     finally:
         local_free(sd)
 
@@ -312,29 +297,14 @@ def desktop(stack, key):
     create_desk = api(user, "CreateDesktopW", handle, W.LPCWSTR, ptr, ptr, dword, dword, ptr)
     current = api(user, "GetProcessWindowStation", handle)
     info = api(user, "GetUserObjectInformationW", W.BOOL, handle, C.c_int, ptr, dword, ptr)
-    if SCOPED:
-        # Открываем уже подготовленную одноразовую станцию с собственным списком доступа.
-        open_station = api(user, "OpenWindowStationW", handle, W.LPCWSTR, W.BOOL, dword)
-        switch = api(user, "SetProcessWindowStation", W.BOOL, handle)
-        station = open_station(os.environ["PAIR_TEST"], False, 0xa0000008)
-        checked(station)
-        stack.callback(api(user, "CloseWindowStation", W.BOOL, handle), station)
-        previous = current()
-        checked(switch(station))
-        stack.callback(switch, previous)
     name = C.create_unicode_buffer(256)
     checked(info(current(), 2, name, C.sizeof(name), C.byref(dword())))
-    if SCOPED:
-        if name.value != os.environ["PAIR_TEST"]:
-            raise RuntimeError("station")
-    elif not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
+    if not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
         raise RuntimeError("station")
-    # Станция LocalService общая. Её список доступа не меняем.
-    if not SCOPED:
+    if not DEDICATED:
         allow_station(user, current(), stack, IDS[key])
     sd = ptr()
-    account = "" if SCOPED else f"(A;;GA;;;{current_sid()})"
-    acl = f"D:P(A;;GA;;;SY){account}(A;;GA;;;{IDS[key]})S:(ML;;NW;;;LW)"
+    acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{current_sid()})(A;;GA;;;{IDS[key]})S:(ML;;NW;;;LW)"
     checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
     try:
         attrs = channel.SecurityAttributes(C.sizeof(channel.SecurityAttributes), sd, False)
@@ -380,14 +350,20 @@ def launch_one(stack, key):
         logon = sid_text(Entry.from_buffer(info, 8).sid)
         if not logon.startswith("S-1-5-5-"):
             raise ValueError("session")
-        entries = (Entry * 5)()
-        for i, value in enumerate((IDS[key], "S-1-5-32-545", "S-1-5-12", "S-1-1-0", logon)):
+        values = [IDS[key], "S-1-5-32-545", "S-1-5-12", "S-1-1-0", logon]
+        if DEDICATED:
+            # Только одноразовая запись одного экземпляра, никогда общая.
+            if key != "one" or not SINGLE:
+                raise RuntimeError("single")
+            values.append(current_sid())
+        entries = (Entry * len(values))()
+        for i, value in enumerate(values):
             sid = ptr()
             checked(convert(value, C.byref(sid)))
             stack.callback(local_free, sid)
             entries[i] = Entry(sid, 0)
         limited = handle()
-        checked(restrict(src, 1, 0, None, 0, None, 5, entries, C.byref(limited)))
+        checked(restrict(src, 1, 0, None, 0, None, len(values), entries, C.byref(limited)))
         stack.callback(release, limited)
         duplicate = api(A, "DuplicateTokenEx", W.BOOL, handle, dword, ptr, C.c_int, C.c_int, ptr)
         checked(duplicate(limited, 0x8B, None, 2, 1, C.byref(token)))
@@ -452,7 +428,7 @@ def observe(key, job):
             release(process)
     if found < 1 or SINGLE and found != 1:
         raise ValueError("image")
-    emit(slot=key, opencode=found, scoped_owner=SCOPED, token_dacl=SINGLE and MODE == "restricted", processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
+    emit(slot=key, opencode=found, dedicated=DEDICATED, token_dacl=SINGLE and MODE == "restricted", processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
     return active
 
 
@@ -541,7 +517,7 @@ def test(keys):
                 procs[k] = launch_one(stack, k)
             requests = {}
             for k, (p, job) in procs.items():
-                request = channel.Request(p, job, k, ROOT / PROJECTS[k], None if SCOPED else current_sid(), IDS[k])
+                request = channel.Request(p, job, k, ROOT / PROJECTS[k], current_sid(), IDS[k], DEDICATED)
                 requests[k] = request
                 stack.callback(request.shutdown)
             until(procs, "start", 15)
@@ -628,14 +604,21 @@ def test(keys):
 
 if __name__ == "__main__":
     try:
-        if not os.getenv("PAIR_TEST", "").startswith("PairTest"):
+        if not current_sid().startswith("S-1-5-80-") or not os.getenv("PAIR_TEST", "").startswith("PairTest"):
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
         SINGLE = (ROOT / "control/suite").read_text(encoding="ascii") == "single"
-        SCOPED = SINGLE and MODE == "restricted_server_git"
-        if SCOPED:
-            if current_sid() != "S-1-5-19" or not IDS["one"].startswith("S-1-5-80-"):
-                raise RuntimeError("scoped service")
+        DEDICATED = SINGLE and MODE == "restricted_server_git"
+        if DEDICATED:
+            # Запретить клиенту открывать процесс координатора, в том числе как владельцу.
+            acl = "D:P(D;;GA;;;RC)(D;;WDWO;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)"
+            sd = ptr()
+            checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
+            try:
+                protect = api(A, "SetKernelObjectSecurity", W.BOOL, handle, dword, ptr)
+                checked(protect(current_process(), 4, sd))
+            finally:
+                local_free(sd)
             parent = ROOT / PROJECTS["one"]
             project = parent / "work"
             project.mkdir()
@@ -647,8 +630,6 @@ if __name__ == "__main__":
             subprocess.run([git, "init", "-q", "--initial-branch=fixture", str(project)],
                            env=env, capture_output=True, timeout=12, check=True)
             PROJECTS["one"] = str(project.relative_to(ROOT))
-        elif not current_sid().startswith("S-1-5-80-"):
-            raise RuntimeError("service account")
         PLAIN = MODE == "restricted_plain_git"
         if PLAIN:
             MODE = "restricted_server_git"
@@ -659,7 +640,7 @@ if __name__ == "__main__":
         PRIVATE_SERVER = MODE in ("control_server", "restricted_server")
         if PRINT_LOGS or PRIVATE_SERVER:
             MODE = "control" if MODE == "control_server" else "restricted"
-        sample = ROOT / PROJECTS["one"] if SCOPED else ROOT / "alpha"
+        sample = ROOT / PROJECTS["one"] if DEDICATED else ROOT / "alpha"
         if roots_ok([sample, sample / ".git"]) or roots_ok([sample, sample]):
             raise ValueError("overlap")
         emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER, git_on_path=GIT_PATH)
