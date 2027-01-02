@@ -45,6 +45,12 @@ def setup(root, account, name, mode, suite):
     ids = {key: sid(value) if mode == "container" else
            "S-1-5-21-" + "-".join(str(secrets.randbits(30)) for _ in range(3)) + "-1100"
            for key, value in packages.items()}
+    scoped = suite == "single" and mode == "restricted_server_git"
+    if scoped:
+        # SID ровно этой временной службы, не общий SID LocalService.
+        result = run(system / "sc.exe", "showsid", name)
+        (service_sid,) = re.findall(rb"S-1-5-80-(?:[0-9]+-){4}[0-9]+", result.stdout)
+        ids["one"] = service_sid.decode("ascii")
     (root / "spec.json").write_text(json.dumps([mode, packages, ids, SLOTS]), encoding="ascii")
 
     def access(target, keys, write=False):
@@ -63,7 +69,8 @@ def setup(root, account, name, mode, suite):
                 raise C.WinError(C.get_last_error())
         finally:
             C.windll.kernel32.LocalFree(descriptor)
-        run(acl, target, "/grant", account + ":" + ("(OI)(CI)" if inherit else "") + ("M" if write else "RX"))
+        if not scoped:
+            run(acl, target, "/grant", account + ":" + ("(OI)(CI)" if inherit else "") + ("M" if write else "RX"))
         if write:
             run(acl, target, "/setintegritylevel", "(OI)(CI)L")
 
@@ -101,6 +108,9 @@ def setup(root, account, name, mode, suite):
     ctl = root / "control"
     ctl.mkdir()
     run(acl, ctl, "/grant", account + ":(OI)(CI)M")
+    if scoped:
+        # Клиент и его потомки не управляют координатором.
+        run(acl, ctl, "/deny", "*S-1-5-12:(OI)(CI)F")
     for path in (root / "spec.json", root / "python.txt", root / (name + ".exe"), root / "host.py"):
         run(acl, path, "/grant", account + ":RX")
     (root / "owner.txt").write_bytes(b"fixture")
@@ -112,6 +122,9 @@ def setup(root, account, name, mode, suite):
             dest = dest / "source"
             dest.mkdir()
         (dest / "common.txt").write_bytes(b"fixture")
+        if scoped and project == "solo":
+            # Рабочий репозиторий создаст координатор под служебной записью.
+            continue
         run(shutil.which("git.exe"), "init", "-q", "--initial-branch=fixture", str(dest))
     for k, project in SLOTS.items():
         home = root / k
@@ -221,6 +234,7 @@ def single_result(events, mode):
     tools = row.get("tools", {})
     plain = mode == "restricted_plain_git"
     restricted = mode.startswith("restricted")
+    scoped = restricted and not plain
     sessions = dict(saved=200, plain=200, repo=200, plain_deleted=200,
                     repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
     git_session = (observation.get("repo_saved") == observation.get("repo") ==
@@ -233,11 +247,13 @@ def single_result(events, mode):
         # Отдельная отрицательная проба в соседнем Git. Её исход не подтверждает
         # работоспособность основного сценария Git и не меняет его вердикт.
         sessions.update(repo_saved=500, repo=500, repo_deleted=None)
-    pipe_evidence = (tools.get("default_acl") == [1, 0] and tools.get("explicit_acl") == [1, 1]
-                     and tools.get("pipe") == tools.get("pipe_dac") == (5 if restricted else 0)
+    default = [0, 1] if scoped else [1, 0]
+    private = [0, 1] if scoped else [1, 1]
+    pipe_evidence = (tools.get("default_acl") == default and tools.get("explicit_acl") == private
+                     and tools.get("pipe") == tools.get("pipe_dac") == (5 if plain else 0)
                      and tools.get("pipe_private") == 0)
     # 0 означает побайтовое совпадение с прямой проверкой Git, 41 — EPERM до запуска.
-    expected = 41 if restricted else 0
+    expected = 41 if plain else 0
     streams = tools.get("bun_streams") == dict(files=0, stdout=expected, stderr=expected, both=expected, private=0)
     diagnosis = (restricted and pipe_evidence and git_error and plain_task
                  and observation.get("repo_saved") == observation.get("repo") == 500
@@ -254,6 +270,9 @@ def single_result(events, mode):
                 and all(tools.get(name) == 1 for name in ("git_found", "tty", "python", "git", "own"))
                 and tools.get("owner") == tools.get("exe_write") == 0
                 and row.get("native") == dict(read=1, handles=1, stop=1, dacl=1)
+                and (not scoped or all(e.get("scoped_owner") is True for e in events if "opencode" in e)
+                     and tools.get("denied") == [0, 0, 0, 0]
+                     and tools.get("visible") == tools.get("hidden") == 0 and not git_error)
                 and observation == sessions and pipe_evidence and (diagnosis if plain else git_session)
                 and all(e.get("token_dacl") is restricted for e in events if "opencode" in e)
                 and tools.get("own_repo") == 0 and tools.get("own_root") == 1
@@ -284,18 +303,25 @@ def main(mode, suite):
     sc = system / "System32/sc.exe"
     name = "PairTest" + secrets.token_hex(12)
     account = "NT SERVICE\\" + name
+    scoped = suite == "single" and mode == "restricted_server_git"
+    login = r"NT AUTHORITY\LocalService" if scoped else account
     with tempfile.TemporaryDirectory(prefix="pair-test-", dir=os.environ["ProgramData"]) as tmp:
         root = Path(tmp)
         run(system / "System32/icacls.exe", root, "/inheritance:r", "/grant:r",
             "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F")
         image = root / (name + ".exe")
-        subprocess.run([system / "Microsoft.NET/Framework64/v4.0.30319/csc.exe", "/nologo",
+        options = ["/define:SCOPED"] if scoped else []
+        subprocess.run([system / "Microsoft.NET/Framework64/v4.0.30319/csc.exe", "/nologo", *options,
                         "/reference:System.ServiceProcess.dll", "/out:" + str(image),
                         HERE / "ParallelTrial.cs"], check=True, timeout=30)
         shutil.copyfile(HERE / "host.py", root / "host.py")
-        run(sc, "create", name, "binPath=", '"' + str(image) + '"', "start=", "demand", "obj=", account)
+        run(sc, "create", name, "binPath=", '"' + str(image) + '"', "start=", "demand", "obj=", login)
         try:
             run(sc, "privs", name, "SeChangeNotifyPrivilege")
+            if scoped:
+                # Только включение уникальной группы в исходный маркер службы.
+                # Для потомков CreateRestrictedToken остаётся обязательным.
+                run(sc, "sidtype", name, "unrestricted")
             size = setup(root, account, name, mode, suite)
             (root / "control/suite").write_text(suite, encoding="ascii")
             evaluate_result = single_result if suite == "single" else evaluate

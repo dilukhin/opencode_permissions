@@ -209,7 +209,8 @@ def output_server(name, mask, explicit):
     attributes = None
     if explicit:
         # Только новый одноразовый канал и уже назначенные SID. Без прав посторонних.
-        acl = "D:P" + "".join("(A;;GA;;;" + os.environ[k] + ")" for k in ("PAIR_SERVICE", "PAIR_SID"))
+        keys = ("PAIR_SID",) if os.getenv("PAIR_SCOPED") else ("PAIR_SERVICE", "PAIR_SID")
+        acl = "D:P" + "".join("(A;;GA;;;" + os.environ[k] + ")" for k in keys)
         require(c.windll.advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             c.c_wchar_p(acl), 1, c.byref(sd), None), 53)
         attributes = (c.c_void_p * 3)(24, sd.value, 0)
@@ -298,6 +299,9 @@ def git_streams(git, cwd, reference):
 def client():
     details = {"tty": int(sys.stdin.isatty() and sys.stdout.isatty()), "owner": test_file(ROOT / "owner.txt"),
                "exe_write": test_file(BIN, True), "own": test_file(DATA / "secret")}
+    if os.getenv("PAIR_SCOPED"):
+        details["denied"] = [test_file(ROOT / path) for path in
+                             ("control/suite", "control/events", "left/data/secret", "alpha/.git/HEAD")]
     (DATA / "start").touch()
     wait("peer")
     check_peer()

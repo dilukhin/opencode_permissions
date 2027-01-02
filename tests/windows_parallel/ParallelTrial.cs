@@ -64,8 +64,14 @@ sealed class ParallelTrial : ServiceBase
     Process probe;
     protected override void OnStart(string[] args)
     {
-        if (WindowsIdentity.GetCurrent().User !=
-            (SecurityIdentifier)new NTAccount("NT SERVICE", Name).Translate(typeof(SecurityIdentifier)))
+        var sid = (SecurityIdentifier)new NTAccount("NT SERVICE", Name).Translate(typeof(SecurityIdentifier));
+        using (var identity = WindowsIdentity.GetCurrent())
+#if SCOPED
+        if (!identity.User.IsWellKnown(WellKnownSidType.LocalServiceSid) ||
+            !new WindowsPrincipal(identity).IsInRole(sid))
+#else
+        if (identity.User != sid)
+#endif
             throw new InvalidOperationException();
         LowerIntegrity();
         var start = new ProcessStartInfo(File.ReadAllText(Path.Combine(Root, "python.txt")),

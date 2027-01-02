@@ -103,7 +103,8 @@ class Request:
         self.valid = True
         self.deadline = time.monotonic() + 120
         self.lock = threading.Lock()
-        acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{user})(A;;0x{CLIENT_ACCESS:x};;;{sid})"
+        account = f"(A;;GA;;;{user})" if user else ""
+        acl = f"D:P(A;;GA;;;SY){account}(A;;0x{CLIENT_ACCESS:x};;;{sid})"
         descriptor = C.c_void_p()
         checked(security_descriptor(acl, 1, C.byref(descriptor), None))
         try:
@@ -220,4 +221,3 @@ def client(key, other, data, wait):
     outcome["read"] = [exchange("read") for _ in range(2)]
     (data / "answer").write_text(json.dumps(outcome))
     wait("continue")
-
