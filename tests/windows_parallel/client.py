@@ -87,6 +87,16 @@ def check_peer():
     (DATA / "checks").write_text(json.dumps(result))
 
 
+def verify_repository(api, root):
+    """Сверить корень и поставщика через собственный API OpenCode."""
+    from urllib.parse import urlencode
+    suffix = "?" + urlencode({"location[directory]": str(root)})
+    location = api("/api/location" + suffix, timeout=6)
+    require(root.samefile(location["directory"]) and root.samefile(location["project"]["directory"]), 57)
+    require(location["project"]["id"] != "global", 58)
+    require(api("/api/vcs" + suffix, timeout=6)["data"]["provider"] == "git", 59)
+
+
 def session_probe(api, fixture, sample):
     """Два новых корня с одинаковыми правами. В обычной папке проверяем и полезный результат."""
     from urllib.error import HTTPError
@@ -151,6 +161,10 @@ def session_probe(api, fixture, sample):
             require(sample.read_text(encoding="utf-8") == "sample\n", 47)
         api(route, method="DELETE", timeout=6)
         result[name + "_deleted"] = 200
+    if os.getenv("PAIR_SCOPED") and result["repo"] == 200:
+        verify_repository(api, DATA / "repo")
+        verify_repository(api, WORK)
+        result["git_verified"] = True
     (DATA / "session_probe").write_text(json.dumps(result))
 
 
@@ -197,7 +211,9 @@ def pipe_acl(server):
     try:
         require(adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
             sd, 1, 4, c.byref(value), None), 52)
-        return [int(";;;" + os.environ[key] + ")" in value.value) for key in ("PAIR_SERVICE", "PAIR_SID")]
+        account = os.environ["PAIR_SERVICE"]
+        service = ";;;" + account + ")" in value.value or account == "S-1-5-19" and ";;;LS)" in value.value
+        return [int(service), int(";;;" + os.environ["PAIR_SID"] + ")" in value.value)]
     finally:
         if value:
             c.windll.kernel32.LocalFree(value)
@@ -355,6 +371,7 @@ def client():
         details["own_repo"] = direct.returncode
         details["own_root"] = int(direct.returncode == 0 and len(direct.stdout.splitlines()) == 3
                                   and own.samefile(os.fsdecode(direct.stdout.splitlines()[-1])))
+        (DATA / "tools").write_text(json.dumps(details))
         require(details["own_root"] == 1 and not direct.stderr, 56)
         details["bun_streams"] = git_streams(git, own, direct.stdout)
         for label, flags in (("visible", 0), ("hidden", subprocess.CREATE_NO_WINDOW)):

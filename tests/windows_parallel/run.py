@@ -237,6 +237,8 @@ def single_result(events, mode):
     scoped = restricted and not plain
     sessions = dict(saved=200, plain=200, repo=200, plain_deleted=200,
                     repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
+    if scoped:
+        sessions["git_verified"] = True
     git_session = (observation.get("repo_saved") == observation.get("repo") ==
                    observation.get("repo_deleted") == 200)
     plain_task = (observation.get("plain_saved") == observation.get("plain") ==

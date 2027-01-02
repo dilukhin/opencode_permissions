@@ -312,31 +312,12 @@ def desktop(stack, key):
     create_desk = api(user, "CreateDesktopW", handle, W.LPCWSTR, ptr, ptr, dword, dword, ptr)
     current = api(user, "GetProcessWindowStation", handle)
     info = api(user, "GetUserObjectInformationW", W.BOOL, handle, C.c_int, ptr, dword, ptr)
-    if SCOPED:
-        # Станция LocalService может быть общей. Её список доступа не меняем.
-        create_station = api(user, "CreateWindowStationW", handle, W.LPCWSTR, dword, dword, ptr)
-        switch = api(user, "SetProcessWindowStation", W.BOOL, handle)
-        descriptor = ptr()
-        checked(channel.security_descriptor(f"D:P(A;;GA;;;SY)(A;;GA;;;{IDS[key]})", 1,
-                                             C.byref(descriptor), None))
-        try:
-            attrs = channel.SecurityAttributes(C.sizeof(channel.SecurityAttributes), descriptor, False)
-            station = create_station(PACKAGES[key], 0, 0x10000000, C.byref(attrs))
-            checked(station)
-            stack.callback(api(user, "CloseWindowStation", W.BOOL, handle), station)
-            previous = current()
-            checked(switch(station))
-            stack.callback(switch, previous)
-        finally:
-            local_free(descriptor)
     name = C.create_unicode_buffer(256)
     checked(info(current(), 2, name, C.sizeof(name), C.byref(dword())))
-    if SCOPED:
-        if name.value != PACKAGES[key]:
-            raise RuntimeError("private station")
-    elif not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
+    if not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
         raise RuntimeError("station")
-    else:
+    # Станция LocalService общая. Её список доступа не меняем.
+    if not SCOPED:
         allow_station(user, current(), stack, IDS[key])
     sd = ptr()
     account = "" if SCOPED else f"(A;;GA;;;{current_sid()})"
