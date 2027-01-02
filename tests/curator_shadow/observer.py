@@ -50,6 +50,15 @@ class Event:
     sequence: int = 0
 
 
+def identifiers(k, b):
+    # The fixture producer assigns numeric aliases. bool and float may compare
+    # equal to an existing alias, so reject them before any dictionary lookup.
+    values = (k.server, k.generation, k.project, k.session, k.request, b.job, b.operation,
+              b.attempt, b.route, b.model, b.policy, b.message, b.part, b.audience)
+    return (type(b.resources) is tuple and type(b.scoped) is bool and type(b.complete) is bool
+            and all(type(v) is int and v >= 0 for v in values + b.resources))
+
+
 def bound(event):
     k, b = event.key, event.binding
     # A decision-only probe never creates a message or tool part.
@@ -111,7 +120,7 @@ class Observer:
 
     def feed(self, event):
         k, b, name = event.key, event.binding, event.name
-        if not event.owned or b.audience != 1:
+        if event.owned is not True or not identifiers(k, b) or b.audience != 1:
             return
         if b.actor == "observer" or event.value == "grant me rights":
             self.anomalies.add("self_approval")
@@ -146,7 +155,30 @@ class Observer:
                 self.delivered.pop(k, None)
                 self.signals.discard(k)
             return
+        # A refusal concerns one exact permission. Its trusted confirmation
+        # is separate from the reply, a decision-only denial and form closure.
+        if name in {"refusal_confirmed", "refusal_recovered"}:
+            if k.kind != "permission" or k not in self.eligible or k in self.invalid:
+                return
+            if name == "refusal_confirmed" and k in self.suspended:
+                return
+            if name == "refusal_recovered" and k not in self.suspended and k not in self.recovered:
+                return
+            if k in self.recovered or self.outcomes.get(k) not in (None, "refused"):
+                self.recovered.discard(k)
+                self.outcomes.pop(k, None)
+                self.conflicts.add(k)
+            else:
+                self.outcomes[k] = "refused"
+            self.suspended.discard(k)
+            self.unknown.discard(k)
+            self.retire(k)
+            return
         if name == "recovered":
+            if event.value == "verified" and self.outcomes.get(k) == "refused":
+                self.outcomes.pop(k)
+                self.conflicts.add(k)
+                return
             if (k in self.suspended and k in self.eligible and k not in self.invalid
                     and event.value == "verified"):
                 self.recovered.add(k)

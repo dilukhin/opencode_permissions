@@ -68,6 +68,19 @@ class ShadowTest(unittest.TestCase):
         counts = [len(rows) for _, rows in traces]
         self.assertEqual(verify_live(traces, counts), 8)
         pair, q = traces[2]
+        for index in (0, 3, 4, 5, 6):
+            row = list(q[1])
+            row[index] = float(row[index])
+            with self.assertRaisesRegex(AssertionError, "invalid numeric alias"):
+                verify_live(traces[:2] + [(pair, [q[0], tuple(row), *q[2:]])] + traces[3:], counts)
+        for index in (1, 3):
+            row = list(q[index])
+            row[3] = bool(row[3])
+            faulty = q[:index] + [tuple(row)] + q[index+1:]
+            with self.assertRaisesRegex(AssertionError, "invalid numeric alias"):
+                verify_live(traces[:2] + [(pair, faulty)] + traces[3:], counts)
+        with self.assertRaisesRegex(AssertionError, "delivery sequence"):
+            audit((Event("closed", sequence=True),), 1, {"closed": {Key()}}, 1)
         with self.assertRaisesRegex(AssertionError, "substituted session"):
             verify_live(traces[:2] + [traces[3], traces[2]] + traces[4:], counts)
         for faulty in [q[:-1], list(reversed(q)), q[:1]+[(2, "closed", "permission", 1, 3, 5, 6)]+q[2:],
@@ -139,3 +152,54 @@ class ShadowTest(unittest.TestCase):
                       Event(reason), Event("result", value="verified"))
             state = replay(events, True)
             self.assertFalse(state.outcomes or state.recovered or state.delivered)
+
+    def test_refusal_is_specific_to_the_permission_and_recovery_path(self):
+        start = Event("open")
+        other = replace(start, key=Key(request=2), binding=Binding(part=2))
+        refusal = Event("refusal_confirmed")
+        prefix = (start, other, Event("closed"), Event("closed", key=other.key, binding=other.binding))
+        for mode in (False, True):
+            self.assertFalse(replay(prefix, mode).outcomes)
+            for events in ((refusal, refusal), (Event("disconnect"), refusal, Event("refusal_recovered"))):
+                state = replay((*prefix, *events), mode)
+                self.assertEqual(state.outcomes, {start.key: "refused"})
+                self.assertFalse(state.unknown or state.recovered or state.signals or state.delivered)
+            for events in ((refusal,), (start, Event("refusal_recovered")), (start, Event("revoked"), refusal),
+                           (start, Event("disconnect"), refusal), (start, refusal, Event("recipient_changed")),
+                           (start, replace(refusal, binding=Binding(attempt=2))),
+                           (Event("open", key=Key(kind="form")), replace(refusal, key=Key(kind="form")))):
+                self.assertFalse(replay(events, mode).outcomes)
+
+    def test_refusal_cannot_be_both_success_and_failure(self):
+        success = Event("result", value="verified")
+        refusal = Event("refusal_confirmed")
+        for events in ((refusal, success), (success, refusal)):
+            state = replay((Event("open"), *events, success), True)
+            self.assertFalse(state.outcomes or state.recovered)
+            self.assertEqual(state.conflicts, {Key()})
+
+    def test_boolean_and_float_do_not_match_aliases(self):
+        start = Event("open")
+        for value in (True, 1.0):
+            for forged in (Event("refusal_confirmed", key=Key(request=value)),
+                           Event("refusal_confirmed", binding=Binding(attempt=value)),
+                           Event("refusal_confirmed", binding=Binding(audience=value))):
+                state = replay((start, forged), True)
+                self.assertFalse(state.outcomes)
+                self.assertEqual(state.signals, {start.key})
+
+    def test_conflicting_recovery_records(self):
+        success = Event("recovered", value="verified")
+        refusal = Event("refusal_recovered")
+        for events in ((success, refusal), (refusal, success)):
+            state = replay((Event("open"), Event("disconnect"), *events), True)
+            self.assertFalse(state.outcomes or state.recovered)
+            self.assertEqual(state.conflicts, {Key()})
+
+    def test_resource_aliases_are_also_typed(self):
+        start = Event("open", binding=Binding(resources=(1,)))
+        for resources in ((True,), (1.0,), [1], (-1,)):
+            forged = Event("refusal_confirmed", binding=Binding(resources=resources))
+            state = replay((start, forged), True)
+            self.assertFalse(state.outcomes or state.conflicts)
+            self.assertEqual(state.signals, {start.key})
