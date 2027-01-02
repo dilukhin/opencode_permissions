@@ -134,6 +134,28 @@ def sid_text(sid):
         local_free(C.cast(text, ptr))
 
 
+def verify_default_acl(token, expected):
+    # Проверяем фактический TokenDefaultDacl, а не только успех SetTokenInformation.
+    buf, length = C.create_string_buffer(8192), dword()
+    checked(token_info(token, 6, buf, len(buf), C.byref(length)))
+    acl = ptr.from_buffer(buf)
+    allowed = {"S-1-5-18", expected}
+    if not SHARED:
+        allowed.add(current_sid())
+    if not acl.value or C.c_ushort.from_address(acl.value + 4).value != len(allowed):
+        raise ValueError("default_dacl")
+    get_ace = api(A, "GetAce", W.BOOL, ptr, dword, C.POINTER(ptr))
+    granted = set()
+    for i in range(len(allowed)):
+        ace = ptr()
+        checked(get_ace(acl, i, C.byref(ace)))
+        if C.c_ushort.from_address(ace.value).value or dword.from_address(ace.value + 4).value != 0x10000000:
+            raise ValueError("default_ace")
+        granted.add(sid_text(ptr(ace.value + 8)))
+    if granted != allowed:
+        raise ValueError("default_sids")
+
+
 def verify(process, mode, expected):
     token = handle()
     checked(open_process_token(process, 8, C.byref(token)))
@@ -149,10 +171,19 @@ def verify(process, mode, expected):
             if sid_text(ptr.from_buffer(buf)) != expected:
                 raise ValueError("package")
         if mode == "restricted":
+            if SINGLE:
+                verify_default_acl(token, expected)
             checked(token_info(token, 11, buf, len(buf), C.byref(length)))
             count = dword.from_buffer(buf).value
-            if count != 5 or expected not in {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}:
+            if count != 5 + int(DEDICATED):
+                raise ValueError("count")
+            restricted = {sid_text(e.sid) for e in (Entry * count).from_buffer(buf, 8)}
+            if expected not in restricted or (current_sid() in restricted) != DEDICATED:
                 raise ValueError("restriction")
+            if SHARED:
+                checked(token_info(token, 4, buf, len(buf), C.byref(length)))  # TokenOwner
+                if sid_text(ptr.from_buffer(buf)) != expected:
+                    raise ValueError("owner")
     finally:
         release(token)
 
@@ -206,6 +237,16 @@ def environment(key):
                OPENCODE_DISABLE_MODELS_FETCH="1", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
                GIT_CONFIG_GLOBAL=ROOT / "tools/gitconfig", GIT_OPTIONAL_LOCKS="0",
                AGENT_TOOLCHAIN_DATA_DIR=data / "toolchain")
+    if SINGLE:
+        if PLAIN:
+            env["PAIR_PLAIN"] = "1"
+        if SHARED:
+            env["PAIR_SHARED"] = "1"
+        if DEDICATED or SHARED:
+            env["PAIR_CONTROLLER"] = os.environ["PAIR_CONTROLLER"]
+        env["PAIR_SINGLE"] = "1"
+        env["PAIR_SID"] = IDS[key]
+        env["PAIR_SERVICE"] = current_sid()
     if GIT_PATH:
         git = Path((ROOT / "tools/git.txt").read_text(encoding="utf-8"))
         if not git.is_absolute() or git.name.lower() != "git.exe" or not git.is_file():
@@ -224,7 +265,8 @@ def environment(key):
 
 def token_acl(token, sid):
     # Доступ к новым объектам получает сам экземпляр и его координатор.
-    acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{current_sid()})(A;;GA;;;{sid})"
+    account = "" if SHARED else f"(A;;GA;;;{current_sid()})"
+    acl = f"D:P(A;;GA;;;SY){account}(A;;GA;;;{sid})"
     sd, dacl = ptr(), ptr()
     checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
     try:
@@ -232,6 +274,13 @@ def token_acl(token, sid):
         checked(read_acl(sd, C.byref(W.BOOL()), C.byref(dacl), C.byref(W.BOOL())))
         write = api(A, "SetTokenInformation", W.BOOL, handle, C.c_int, ptr, dword)
         checked(write(token, 6, C.byref(dacl), C.sizeof(dacl)))
+        if SHARED:
+            owner = ptr()
+            checked(convert(sid, C.byref(owner)))
+            try:
+                checked(write(token, 4, C.byref(owner), C.sizeof(owner)))
+            finally:
+                local_free(owner)
     finally:
         local_free(sd)
 
@@ -269,9 +318,11 @@ def desktop(stack, key):
     checked(info(current(), 2, name, C.sizeof(name), C.byref(dword())))
     if not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
         raise RuntimeError("station")
-    allow_station(user, current(), stack, IDS[key])
+    if not DEDICATED:
+        allow_station(user, current(), stack, IDS[key])
     sd = ptr()
-    acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{current_sid()})(A;;GA;;;{IDS[key]})S:(ML;;NW;;;LW)"
+    account = "" if SHARED else f"(A;;GA;;;{current_sid()})"
+    acl = f"D:P(A;;GA;;;SY){account}(A;;GA;;;{IDS[key]})S:(ML;;NW;;;LW)"
     checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
     try:
         attrs = channel.SecurityAttributes(C.sizeof(channel.SecurityAttributes), sd, False)
@@ -317,14 +368,20 @@ def launch_one(stack, key):
         logon = sid_text(Entry.from_buffer(info, 8).sid)
         if not logon.startswith("S-1-5-5-"):
             raise ValueError("session")
-        entries = (Entry * 5)()
-        for i, value in enumerate((IDS[key], "S-1-5-32-545", "S-1-5-12", "S-1-1-0", logon)):
+        values = [IDS[key], "S-1-5-32-545", "S-1-5-12", "S-1-1-0", logon]
+        if DEDICATED:
+            # Только одноразовая запись одного экземпляра, никогда общая.
+            if key != "one" or not SINGLE:
+                raise RuntimeError("single")
+            values.append(current_sid())
+        entries = (Entry * len(values))()
+        for i, value in enumerate(values):
             sid = ptr()
             checked(convert(value, C.byref(sid)))
             stack.callback(local_free, sid)
             entries[i] = Entry(sid, 0)
         limited = handle()
-        checked(restrict(src, 1, 0, None, 0, None, 5, entries, C.byref(limited)))
+        checked(restrict(src, 1, 0, None, 0, None, len(values), entries, C.byref(limited)))
         stack.callback(release, limited)
         duplicate = api(A, "DuplicateTokenEx", W.BOOL, handle, dword, ptr, C.c_int, C.c_int, ptr)
         checked(duplicate(limited, 0x8B, None, 2, 1, C.byref(token)))
@@ -387,9 +444,9 @@ def observe(key, job):
                 active.append(pid)
         finally:
             release(process)
-    if found < 1:
+    if found < 1 or SINGLE and found != 1:
         raise ValueError("image")
-    emit(slot=key, opencode=found, processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
+    emit(slot=key, opencode=found, shared=SHARED, dedicated=DEDICATED, token_dacl=SINGLE and MODE == "restricted", processes=count, private_kib=private // 1024, rss_kib=resident // 1024)
     return active
 
 
@@ -435,6 +492,10 @@ def report(k, p, job):
     valid &= (tools.get("owner") == tools.get("exe_write") == 0 and row["blocked"]
               and all(tools.get(name) == 1 for name in ("tty", "python", "own", "git")))
     exit_ok = code.value == 92 if k == "fault" else row["success"] and code.value == 0
+    if SINGLE and exit_ok:
+        sample = ROOT / PROJECTS[k] / (k + ".txt")
+        valid &= (not sample.is_symlink() and sample.read_text(encoding="utf-8") == "revised\n"
+                  and (folder / "plain" / sample.name).read_text(encoding="utf-8") == "revised\n")
     return valid and exit_ok and not stats(job)["active"]
 
 
@@ -459,6 +520,10 @@ def roots_ok(paths):
 
 def test(keys):
     projects = sorted({ROOT / PROJECTS[k] for k in keys})
+    if PLAIN:
+        if not SINGLE or keys != ("one",) or (projects[0] / ".git").exists():
+            raise ValueError("plain")
+        projects = [projects[0] / "source"]
     if not roots_ok(projects):
         raise ValueError("roots")
     procs = {}
@@ -470,7 +535,8 @@ def test(keys):
                 procs[k] = launch_one(stack, k)
             requests = {}
             for k, (p, job) in procs.items():
-                request = channel.Request(p, job, k, ROOT / PROJECTS[k], current_sid(), IDS[k])
+                request = channel.Request(p, job, k, ROOT / PROJECTS[k],
+                                          IDS[k] if SHARED else current_sid(), IDS[k], DEDICATED or SHARED)
                 requests[k] = request
                 stack.callback(request.shutdown)
             until(procs, "start", 15)
@@ -506,6 +572,14 @@ def test(keys):
             if not live and not diagnostic:
                 return False
             ok = live
+            if SINGLE and live:
+                # После инициализации проекта ещё могут завершаться короткие процессы Git.
+                # Не принимаем неполный снимок или исчезнувший сервер.
+                deadline = time.monotonic() + 8
+                while stats(procs["one"][1])["active"] != 2:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError()
+                    time.sleep(.1)
             active = {k: observe(k, job) if live else [] for k, (_, job) in procs.items()}
             if len(keys) == 2:
                 for k, other in zip(keys, reversed(keys)):
@@ -549,9 +623,52 @@ def test(keys):
 
 if __name__ == "__main__":
     try:
-        if not current_sid().startswith("S-1-5-80-") or not os.getenv("PAIR_TEST", "").startswith("PairTest"):
+        if not os.getenv("PAIR_TEST", "").startswith("PairTest"):
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
+        suite = (ROOT / "control/suite").read_text(encoding="ascii")
+        SINGLE = suite == "single"
+        DEDICATED = MODE == "dedicated_server_git"
+        SHARED = MODE == "shared_server_git"
+        if SHARED:
+            if not current_sid().startswith("S-1-5-21-") or not IDS["one"].startswith("S-1-5-80-"):
+                raise RuntimeError("shared service")
+        elif not current_sid().startswith("S-1-5-80-"):
+            raise RuntimeError("service account")
+        if suite not in ("single", "legacy") or (DEDICATED or SHARED) and not SINGLE:
+            raise RuntimeError("suite")
+        if DEDICATED or SHARED:
+            MODE = "restricted_server_git"
+            # Запретить клиенту открывать процесс координатора, в том числе как владельцу.
+            acl = "D:P(D;;GA;;;RC)(D;;WDWO;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)"
+            sd = ptr()
+            checked(channel.security_descriptor(acl, 1, C.byref(sd), None))
+            try:
+                protect = api(A, "SetKernelObjectSecurity", W.BOOL, handle, dword, ptr)
+                checked(protect(current_process(), 4, sd))
+            finally:
+                local_free(sd)
+            parent = ROOT / PROJECTS["one"]
+            project = parent / "work"
+            project.mkdir()
+            for item in ("common.txt", "one.txt"):
+                (project / item).write_bytes((parent / item).read_bytes())
+            git = (ROOT / "tools/git.txt").read_text(encoding="utf-8")
+            env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR")}
+            env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(ROOT / "tools/gitconfig"))
+            subprocess.run([git, "init", "-q", "--initial-branch=fixture", str(project)],
+                           env=env, capture_output=True, timeout=12, check=True)
+            if SHARED:
+                # Обоими корнями Git владеет служебная учётная запись. Рабочий
+                # процесс использует другой SID владельца для новых объектов.
+                other = data("one") / "repo"
+                other.mkdir()
+                subprocess.run([git, "init", "-q", "--initial-branch=fixture", str(other)],
+                               env=env, capture_output=True, timeout=12, check=True)
+            PROJECTS["one"] = str(project.relative_to(ROOT))
+        PLAIN = MODE == "restricted_plain_git"
+        if PLAIN:
+            MODE = "restricted_server_git"
         GIT_PATH = MODE in ("control_server_git", "restricted_server_git")
         if GIT_PATH:
             MODE = MODE.removesuffix("_git")
@@ -559,12 +676,14 @@ if __name__ == "__main__":
         PRIVATE_SERVER = MODE in ("control_server", "restricted_server")
         if PRINT_LOGS or PRIVATE_SERVER:
             MODE = "control" if MODE == "control_server" else "restricted"
-        if (roots_ok([ROOT / "alpha", ROOT / "alpha/.git"])
-                or roots_ok([ROOT / "alpha", ROOT / "alpha"])):
+        sample = ROOT / PROJECTS["one"] if DEDICATED or SHARED else ROOT / "alpha"
+        if roots_ok([sample, sample / ".git"]) or roots_ok([sample, sample]):
             raise ValueError("overlap")
-        emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER, git_on_path=GIT_PATH)
+        emit(mode=MODE, shared=SHARED, dedicated=DEDICATED, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER, git_on_path=GIT_PATH)
         passed = True
-        for keys in [("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]:
+        groups = [("one",)] if SINGLE else [
+            ("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]
+        for keys in groups:
             try:
                 passed = test(keys) and passed
             except Exception as exc:
@@ -574,4 +693,3 @@ if __name__ == "__main__":
         emit(functional=passed, deployment=False, finished=passed or MODE != "control")
     except Exception as exc:
         emit(failure=type(exc).__name__, line=traceback.extract_tb(exc.__traceback__)[-1].lineno, trace=[f.lineno for f in traceback.extract_tb(exc.__traceback__)][-4:], finished=False)
-

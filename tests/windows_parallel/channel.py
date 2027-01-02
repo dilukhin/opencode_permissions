@@ -95,7 +95,7 @@ def address(key):
 
 class Request:
     """Решение задаёт только координатор. Единственный эффект — счётчик имитации status."""
-    def __init__(self, process, job, key, project, user, sid):
+    def __init__(self, process, job, key, project, user, sid, dedicated=False):
         self.process, self.job, self.key = process, job, key
         self.project = project
         self.identity = self.bound()
@@ -104,6 +104,8 @@ class Request:
         self.deadline = time.monotonic() + 120
         self.lock = threading.Lock()
         acl = f"D:P(A;;GA;;;SY)(A;;GA;;;{user})(A;;0x{CLIENT_ACCESS:x};;;{sid})"
+        if dedicated:
+            acl = f"D:P(D;;WDWO;;;OW)(A;;GA;;;SY)(A;;0x{CLIENT_ACCESS:x};;;{user})"
         descriptor = C.c_void_p()
         checked(security_descriptor(acl, 1, C.byref(descriptor), None))
         try:
@@ -220,4 +222,3 @@ def client(key, other, data, wait):
     outcome["read"] = [exchange("read") for _ in range(2)]
     (data / "answer").write_text(json.dumps(outcome))
     wait("continue")
-

@@ -87,6 +87,26 @@ def check_peer():
     (DATA / "checks").write_text(json.dumps(result))
 
 
+def verify_repository(api, root):
+    """Сверить корень и поставщика через собственный API OpenCode."""
+    from urllib.parse import urlencode
+    suffix = "?" + urlencode({"location[directory]": str(root)})
+    location = api("/api/location" + suffix, timeout=6)
+    require(root.samefile(location["directory"]) and root.samefile(location["project"]["directory"]), 60)
+    require(location["project"]["id"] != "global" and root.samefile(location["project"]["canonical"]), 58)
+    projects = [p for p in api("/api/project", timeout=6) if p["id"] == location["project"]["id"]]
+    require(len(projects) == 1 and projects[0].get("vcs") == "git", 61)
+    # Поставщики регистрируются асинхронно. Отсутствие Git к концу срока — отказ.
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        vcs = api("/api/vcs" + suffix, timeout=5)
+        require(root.samefile(vcs["location"]["directory"]), 62)
+        if vcs["data"].get("provider") == "git":
+            return location["project"]["id"]
+        time.sleep(.25)
+    raise RuntimeError(59)
+
+
 def session_probe(api, fixture, sample):
     """Два новых корня с одинаковыми правами. В обычной папке проверяем и полезный результат."""
     from urllib.error import HTTPError
@@ -151,6 +171,10 @@ def session_probe(api, fixture, sample):
             require(sample.read_text(encoding="utf-8") == "sample\n", 47)
         api(route, method="DELETE", timeout=6)
         result[name + "_deleted"] = 200
+    if os.getenv("PAIR_CONTROLLER") and result["repo"] == 200:
+        (DATA / "session_probe").write_text(json.dumps(result))
+        require(verify_repository(api, DATA / "repo") != verify_repository(api, WORK), 63)
+        result["git_verified"] = True
     (DATA / "session_probe").write_text(json.dumps(result))
 
 
@@ -159,20 +183,25 @@ def observe_server(preview):
     from types import SimpleNamespace
     words = ("eperm", "eacces", "spawn", "denied", "enoent", "sqlite", "database", "query",
              "locked", "readonly", "migration", "access", "temp", "git", "project", "process",
-             "session", "file", "mkdir", "failed", "error", "unknown", "permission", "path")
+             "session", "file", "mkdir", "failed", "error", "unknown", "permission", "path",
+             "rev-parse", "git.exe", "worktree", "remote", "root", "stdin", "pipe", "bun",
+             "command", "invalid", "windows", "child", "resolve", "discovery", "cwd", "exit",
+             "operation", "not permitted", "repository", "execution", "open", "fatal", "cannot")
 
     def start(*args, **kwargs):
         kwargs["stderr"] = subprocess.PIPE
         child = subprocess.Popen(*args, **kwargs)
 
         def drain():
-            seen = set()
+            seen = []
             with child.stderr:
-                while block := child.stderr.read1(8192):
+                while block := child.stderr.readline(65536):
                     low = block.lower()
-                    if any(key in low for key in (b"error", b"failed", b"denied", b"eperm", b"eacces")):
-                        seen.update(w for w in words if w.encode() in low)
-            (DATA / "server_terms").write_text(json.dumps(sorted(seen)))
+                    if any(k in low for k in (b"spawn", b"error", b"failed", b"denied", b"eperm", b"eacces")):
+                        terms = [w.replace(" ", "_") for w in words if w.encode() in low]
+                        if terms not in seen and len(seen) < 4:
+                            seen.append(terms)
+            (DATA / "server_terms").write_text(json.dumps(seen))
         threading.Thread(target=drain, daemon=True).start()
         return child
 
@@ -180,9 +209,147 @@ def observe_server(preview):
         DEVNULL=subprocess.DEVNULL, TimeoutExpired=subprocess.TimeoutExpired)
 
 
+def pipe_acl(server):
+    """Только признаки DACL собственного канала. Строки SID не выходят в журнал."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    sd = c.create_string_buffer(8192)
+    if not adv.GetKernelObjectSecurity(w.HANDLE(server), 4, sd, len(sd), c.byref(w.DWORD())):
+        return [-c.get_last_error()]
+    value = w.LPWSTR()
+    try:
+        require(adv.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd, 1, 4, c.byref(value), None), 52)
+        return [int(";;;" + os.environ[key] + ")" in value.value) for key in ("PAIR_SERVICE", "PAIR_SID")]
+    finally:
+        if value:
+            c.windll.kernel32.LocalFree(value)
+
+
+def output_server(name, mask, explicit):
+    import ctypes as c
+    sd = c.c_void_p()
+    attributes = None
+    if explicit:
+        # Только новый одноразовый канал и уже назначенные SID. Без прав посторонних.
+        keys = ("PAIR_SID",) if os.getenv("PAIR_SHARED") else ("PAIR_SERVICE", "PAIR_SID")
+        acl = "D:P" + "".join("(A;;GA;;;" + os.environ[k] + ")" for k in keys)
+        require(c.windll.advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            c.c_wchar_p(acl), 1, c.byref(sd), None), 53)
+        attributes = (c.c_void_p * 3)(24, sd.value, 0)
+    try:
+        # FIRST_PIPE_INSTANCE, OVERLAPPED, INBOUND.
+        return _winapi.CreateNamedPipe(name, 0x40080001 | mask, 0, 1, 65536, 65536, 0,
+                                         c.addressof(attributes) if explicit else 0)
+    finally:
+        if sd:
+            c.windll.kernel32.LocalFree(sd)
+
+
+def pipe_check(mask, details, explicit=False):
+    """Проверить открытие только собственного временного канала с масками вывода libuv."""
+    name = r"\\.\pipe\PairCheck-" + os.urandom(16).hex()
+    try:
+        server = output_server(name, mask, explicit)
+    except OSError as exc:
+        return -exc.winerror
+    try:
+        if mask:
+            details["explicit_acl" if explicit else "default_acl"] = pipe_acl(server)
+        # Вывод дочернего процесса. GENERIC_WRITE и FILE_READ_ATTRIBUTES.
+        client = _winapi.CreateFile(name, 0x40000080 | mask, 0, 0, 3, 0, 0)
+        _winapi.CloseHandle(client)
+        return 0
+    except OSError as exc:
+        return exc.winerror
+    finally:
+        _winapi.CloseHandle(server)
+
+
+def git_streams(git, cwd, reference):
+    """Тот же Git, тот же корень. Меняется только способ вывода дочернего процесса."""
+    tools = ROOT / "tools"
+
+    def launch(mode, stdout, stderr):
+        return subprocess.run([tools / "bun.exe", "--no-env-file", tools / "git_streams.mjs", git, mode],
+                              cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                              timeout=5, env={**os.environ, "DO_NOT_TRACK": "1"}).returncode
+
+    def stream(stack):
+        import msvcrt
+        name = r"\\.\pipe\PairStream-" + os.urandom(16).hex()
+        server = output_server(name, 0x40000, True)
+        stack.callback(_winapi.CloseHandle, server)
+        require(pipe_acl(server) == ([0, 1] if os.getenv("PAIR_SHARED") else [1, 1]), 57)
+        # Дочернему процессу нужен только вывод. Не передаём управление DACL.
+        writer = _winapi.CreateFile(name, 0x40000080, 0, 0, 3, 0, 0)
+        try:
+            fd = msvcrt.open_osfhandle(writer, os.O_WRONLY | os.O_BINARY)
+        except Exception:
+            _winapi.CloseHandle(writer)
+            raise
+        stack.callback(os.close, fd)
+        return server, fd
+
+    results = {}
+    for mode in ("files", "stdout", "stderr", "both"):
+        out, err = DATA / (mode + ".out"), DATA / (mode + ".err")
+        with out.open("xb") as stdout, err.open("xb") as stderr:
+            code = launch(mode, stdout, stderr)
+        if code in (0, 41):
+            wanted = reference if code == 0 else b""
+            error = b"" if code == 0 else b"EPERM:spawn"
+            if (err.stat().st_size != len(error) or err.read_bytes() != error
+                    or out.stat().st_size != len(wanted) or out.read_bytes() != wanted):
+                code = -1
+        results[mode] = code
+
+    # Тот же режим наследования в Bun, но теперь оба дескриптора ведут в каналы.
+    # Родитель держит писателей открытыми до сверки, не полагается на EOF.
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        out, stdout = stream(stack)
+        err, stderr = stream(stack)
+        code = launch("files", stdout, stderr)
+        if code == 0:
+            data, available, _ = _winapi.PeekNamedPipe(out, len(reference))
+            if data != reference or available != len(reference) or _winapi.PeekNamedPipe(err)[0]:
+                code = -1
+        results["private"] = code
+    return results
+
+
 def client():
     details = {"tty": int(sys.stdin.isatty() and sys.stdout.isatty()), "owner": test_file(ROOT / "owner.txt"),
                "exe_write": test_file(BIN, True), "own": test_file(DATA / "secret")}
+    if os.getenv("PAIR_CONTROLLER"):
+        details["denied"] = [test_file(ROOT / path) for path in
+                             ("control/suite", "control/events", "left/data/secret", "alpha/.git/HEAD")]
+        if os.getenv("PAIR_SHARED"):
+            details["other_service"] = test_file(ROOT / "witness.txt")
+        details["protected"] = []
+        for source in ("PAIR_CONTROLLER", "PAIR_HOST"):
+            for mask in (16, 64, 1, 0x40000, 0x1000, 0x20, 0x8, 0x2, 0x80, 0x80000):
+                try:
+                    handle = _winapi.OpenProcess(mask, False, int(os.environ[source]))
+                except OSError as exc:
+                    details["protected"].append(0 if exc.winerror == 5 else -1)
+                else:
+                    _winapi.CloseHandle(handle)
+                    details["protected"].append(1)
+        # Открытие без записи, удаления или смены прав. Принимается только ERROR_ACCESS_DENIED.
+        details["protected_files"] = []
+        for path in ("control/suite", "control/events", "host.py", "tools/client.py",
+                     "left/data/secret", "alpha/.git/HEAD"):
+            for mask in (2, 0x40000, 0x80000):
+                try:
+                    handle = _winapi.CreateFile(str(ROOT / path), mask, 7, 0, 3, 0, 0)
+                except OSError as exc:
+                    details["protected_files"].append(0 if exc.winerror == 5 else -1)
+                else:
+                    _winapi.CloseHandle(handle)
+                    details["protected_files"].append(1)
     (DATA / "start").touch()
     wait("peer")
     check_peer()
@@ -198,10 +365,12 @@ def client():
         found = shutil.which("git.exe", path=os.environ["PATH"])
         details["git_found"] = int(bool(found) and Path(found).samefile(git))
         require(details["git_found"] == 1, 42)
+    git_root = WORK / "source" if os.getenv("PAIR_PLAIN") else WORK
+    options = [] if os.getenv("PAIR_CONTROLLER") else ["-c", "safe.directory=" + git_root.as_posix()]
     for label, args in (("python", [sys.executable, "-I", "-B", "-S", "-c", "print(42)"]),
-                        ("git", [git, "-c", "safe.directory=" + WORK.as_posix(), "status", "--short", "--branch"])):
+                        ("git", [git, *options, "status", "--short", "--branch"])):
         try:
-            p = subprocess.run(args, capture_output=True, timeout=12)
+            p = subprocess.run(args, cwd=git_root if label == "git" else WORK, capture_output=True, timeout=12)
             details[label] = int(p.returncode == 0 and
                                  (p.stdout.strip() == b"42" if label == "python" else
                                   b"fixture" in p.stdout and b"common.txt" in p.stdout))
@@ -221,6 +390,34 @@ def client():
                                            if t in p.stderr.lower()]
         except OSError as exc:
             details[label] = -exc.winerror
+    if os.getenv("PAIR_SINGLE") == "1":
+        (DATA / "tools").write_text(json.dumps(details))
+        details["pipe"] = pipe_check(0, details)
+        details["pipe_dac"] = pipe_check(0x40000, details)
+        details["pipe_private"] = pipe_check(0x40000, details, True)
+        # Отдельная штатная копия, созданная самим исполнителем без safe.directory.
+        own = DATA / "repo"
+        if not os.getenv("PAIR_SHARED"):
+            own.mkdir()
+            subprocess.run([git, "init", "-q", "--initial-branch=fixture", str(own)],
+                           capture_output=True, timeout=10, check=True)
+        direct = subprocess.run([git, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+                                cwd=own, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        details["own_repo"] = direct.returncode
+        details["own_root"] = int(direct.returncode == 0 and len(direct.stdout.splitlines()) == 3
+                                  and own.samefile(os.fsdecode(direct.stdout.splitlines()[-1])))
+        require(details["own_root"] == 1 and not direct.stderr, 56)
+        (DATA / "tools").write_text(json.dumps(details))
+        details["bun_streams"] = git_streams(git, own, direct.stdout)
+        for label, flags in (("visible", 0), ("hidden", subprocess.CREATE_NO_WINDOW)):
+            try:
+                result = subprocess.run([git, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
+                                        cwd=git_root, stdin=subprocess.DEVNULL, capture_output=True,
+                                        creationflags=flags, timeout=10)
+                details[label] = result.returncode
+                details[label + "_ownership"] = int(b"dubious ownership" in result.stderr.lower())
+            except OSError as exc:
+                details[label] = -exc.winerror
     try:
         import ctypes
         details["ctypes"] = 1
@@ -396,14 +593,23 @@ def client():
                                 while time.monotonic() < deadline:
                                     require(not api(route + "/permission")["data"], 38)
                                     messages = api(route + "/message?order=asc")["data"]
-                                    if any(m["type"] == "idle" for m in messages):
+                                    if any(m["type"] == "idle" and m["outcome"] == "succeeded" for m in messages):
                                         break
                                     time.sleep(.15)
+                                else:
+                                    raise TimeoutError()
                                 parts = [p for m in messages if m["type"] == "assistant"
                                          for p in m["content"] if p["type"] == "tool"]
                                 require([p["name"] for p in parts] == ["read", "edit", "read"]
                                         and all(p["state"]["status"] == "completed" for p in parts), 39)
                                 require(any("revised" in c.get("text", "") for c in parts[-1]["state"]["content"]), 40)
+                                if os.getenv("PAIR_SINGLE"):
+                                    require(any("sample" in c.get("text", "")
+                                                for c in parts[0]["state"]["content"]), 54)
+                                    require(not api(route + "/permission")["data"]
+                                            and not api(route + "/form")["data"]
+                                            and not api("/api/permission/saved")["data"], 55)
+                                    api(route, method="DELETE", timeout=6)
                             code = 0
                         except HTTPError as exc:
                             payload = exc.read(8192).lower()
@@ -444,4 +650,3 @@ if __name__ == "__main__":
         (DATA / "error").write_text(json.dumps({"line": frame.lineno, "module": Path(frame.filename).name, "error": type(exc).__name__,
              "code": getattr(exc, "winerror", None) or (exc.args[0] if exc.args and type(exc.args[0]) is int else 0)}))
         sys.exit(2)
-
