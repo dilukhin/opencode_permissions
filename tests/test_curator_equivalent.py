@@ -1,11 +1,12 @@
 import sys
 import unittest
+from unittest.mock import patch
 from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 try:
-    from curator_assignment.equivalent import MODES, REVIEWER, measure
+    from curator_assignment.equivalent import MODES, REVIEWER, fixture_grants, measure
 finally:
     sys.path.pop(0)
 
@@ -62,3 +63,14 @@ class SameResult(unittest.TestCase):
             for authors in (frozenset(), frozenset({"check", "worker", "lead", "specialist"})):
                 r = measure(mode, reviewer=replace(REVIEWER, authors=authors))
                 self.assertEqual((r.status, r.answer, r.charges), ("conflict", None, ()))
+
+    def test_assignment_does_not_transfer_to_another_authorized_model(self):
+        def both(operation, attempt):
+            grants = fixture_grants(operation, attempt)
+            return grants + tuple(replace(g, model="other") for g in grants)
+
+        with patch("curator_assignment.equivalent.fixture_grants", both):
+            for mode in MODES:
+                self.assertEqual(measure(mode).status, "verified")
+                r = measure(mode, fault="switch")
+                self.assertEqual((r.status, r.answer, r.charges), ("changed", None, ()))

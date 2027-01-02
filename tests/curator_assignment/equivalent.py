@@ -78,7 +78,8 @@ def measure(mode, *, budget=4000, fault=None, reviewer=REVIEWER):
                             else g for g in grants)
             team = tuple(replace(m, model="other") if fault == "switch" and m == actor
                          else m for m in TEAM)
-            if plan(work, team, current, mode, remaining, 2, facts) != selection:
+            latest = plan(work, team, current, mode, remaining, 2, facts)
+            if latest != selection or actor not in team:
                 return Report("changed", tuple(charges))
             charges.append(Charge(actor.actor, attempt, inputs, outputs, actor.rate, run > 1))
             partial = [name for name, old, new in batch if old == "pass" and new == "fail"]
