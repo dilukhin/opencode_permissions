@@ -25,7 +25,7 @@ class Traffic:
 
 def analyze(mode, *, compact=True, fault=None, budget=4000):
     """Count UTF-8 bytes of two alternative views of exactly the same work."""
-    if type(compact) is not bool or fault not in (None, "omit", "lost", "duplicate", "stale", "foreign", "alter"):
+    if type(compact) is not bool or fault not in (None, "omit", "lost", "duplicate", "stale", "foreign", "alter", "first_alter"):
         raise ValueError("unknown fixture")
     # Replay the verified assignment experiment. Its charges are the trusted
     # manifest, not claims about spending made by a recipient.
@@ -62,10 +62,14 @@ def analyze(mode, *, compact=True, fault=None, budget=4000):
         deliveries = [expected]
         if fault == "duplicate":
             deliveries.append(expected)
-        elif fault in ("stale", "foreign", "alter"):
+        elif fault in ("stale", "foreign", "alter", "first_alter"):
             change = {"stale": {"attempt": "old"}, "foreign": {"project": "another"},
-                      "alter": {"regressions": ["extra"]}}[fault]
-            deliveries.append(encode({**ref, "regressions": regressions, **change}))
+                      "alter": {"regressions": ["extra"]}}[fault.removeprefix("first_")]
+            changed = encode({**ref, "regressions": regressions, **change})
+            if fault == "first_alter":
+                deliveries = [changed]
+            else:
+                deliveries.append(changed)
         for raw in deliveries:
             returned += len(raw)
             if raw != expected:

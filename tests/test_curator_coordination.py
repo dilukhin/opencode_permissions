@@ -59,3 +59,16 @@ class Coordination(unittest.TestCase):
             short = analyze(mode, fault="omit", budget=2 * total - 1)
             self.assertEqual((short.status, short.answer), ("budget", None))
             self.assertLess(short.cost, 2 * total)
+
+    def test_conflict_cannot_unsend_a_previous_summary(self):
+        for mode in MODES:
+            first = analyze(mode, fault="first_alter")
+            late = analyze(mode, fault="alter")
+            self.assertEqual((first.status, late.status), ("conflict", "conflict"))
+            self.assertEqual((first.answer, late.answer), (None, None))
+            self.assertEqual((first.accepted, late.accepted), (0, 1))
+            self.assertEqual(first.cost, late.cost)
+            self.assertLess(first.lead_bytes, late.lead_bytes)
+            self.assertLess(first.reply_bytes, late.reply_bytes)
+        self.assertEqual(analyze("specialist_available", fault="first_alter").lead_bytes, 157)
+        self.assertEqual(analyze("specialist_available", fault="alter").lead_bytes, 224)
