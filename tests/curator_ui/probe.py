@@ -14,7 +14,7 @@ sys.path.insert(0, str(HERE.parents[1] / "downstream" / "tests"))
 import opencode_v2_fixture_task as fixture
 from run_opencode_v2_permissions import isolated_env, private_server, wait_for_agent
 sys.path.insert(0, str(HERE))
-from terminal_fixture import PROMPT, terminal_server
+from terminal_fixture import PROMPT, replay_reject, terminal_server
 
 
 def check(value, reason):
@@ -72,6 +72,7 @@ def exercise(api, root, project, attach=None):
                   "missing or repeated synthetic ask")
             seen.add(item["id"])
             reject(item)
+        previous = item["id"]
         check(trace() == baseline and not any(p["type"] == "tool" for m in messages()
                                                 if m["type"] == "assistant" for p in m["content"]),
               "evaluation count or premature execution")
@@ -96,6 +97,11 @@ def exercise(api, root, project, attach=None):
         if observe:
             observe("pending", panel=True)
             check(pending() == [item], "request changed during snapshot")
+        # A late reply to the previous standalone check of this same resource.
+        replay_reject(api, permissions, previous, [item])
+        if observe:
+            observe("after-stale", panel=True)
+        check(pending() == [item], "request changed after stale reply")
         reject(item)
         until(lambda: any(m["type"] == "idle" for m in messages()))
         parts = [p for m in messages() if m["type"] == "assistant" for p in m["content"] if p["type"] == "tool"]
@@ -106,6 +112,9 @@ def exercise(api, root, project, attach=None):
               "unexpected error instead of the native rejection")
         if observe:
             observe("rejected", panel=False)
+        replay_reject(api, permissions, item["id"], [])
+        check([p for m in messages() if m["type"] == "assistant"
+               for p in m["content"] if p["type"] == "tool"] == parts, "replay changed tool result")
         check(trace() == inside + ["returned-ask"], "extra tool or check after rejection")
         check(not api(saved)["data"] and not pending() and not api(route + "/form")["data"], "residual state")
     finally:
@@ -146,7 +155,7 @@ def run(version, binary, *, terminal=False):
         check(sample.read_bytes() == b"fixture" and config.read_text(encoding="utf-8") == original, "fixture changed")
     print(json.dumps({"version": version, "api_checks": 2, "hard_deny": 1, "pending_at_barrier": 0,
                       "pending_after": 1, "rejects": 3, "grants": 0, "auto_reply": False,
-                      "pty_snapshots": 3 if terminal else 0}))
+                      "stale_rejects": 2, "clients": 2 if terminal else 0, "pty_snapshots": 8 if terminal else 0}))
 
 
 if __name__ == "__main__":

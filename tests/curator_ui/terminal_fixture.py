@@ -2,12 +2,14 @@
 from base64 import b64encode
 from contextlib import contextmanager, ExitStack
 from http.client import HTTPConnection
+from io import BytesIO
 import json
 import re
 import secrets
 import subprocess
 import sys
 import time
+from urllib.error import HTTPError
 
 PROMPT = "Read the sample."
 LABELS = ("Permission required", "Allow once", "Reject", "Always allow")
@@ -27,6 +29,28 @@ def matches(frame, panel):
     return frame["sample"] and all(frame[key] == 1 for key in LABELS)
 
 
+def replay_reject(api, permissions, previous, expected):
+    """Only on the isolated fixture. A missing request must not consume its successor."""
+    if any(item["id"] == previous for item in expected) or api(permissions)["data"] != expected:
+        raise AssertionError("not a stale request")
+    try:
+        api(f"{permissions}/{previous}/reply", {"decision": "reject"})
+    except HTTPError as exc:
+        with exc:
+            status = exc.code
+            payload = exc.read(8193)
+    else:
+        raise AssertionError("stale reply returned success")
+    if status != 404 or api(permissions)["data"] != expected:
+        raise AssertionError(f"unexpected stale reply or changed pending set (HTTP {status})")
+    if len(payload) > 8192:
+        raise AssertionError("unexpected error size")
+    error = json.loads(payload)
+    if error.get("_tag") != "PermissionNotFoundError" or error.get("requestID") != previous:
+        raise AssertionError("wrong missing permission")
+    print(json.dumps({"stale_http": status, "pending_unchanged": len(expected)}), flush=True)
+
+
 @contextmanager
 def pane(binary, project, env, base, session):
     socket = project.parent / "ui.sock"
@@ -41,22 +65,37 @@ def pane(binary, project, env, base, session):
             check=True, timeout=5,
         ).stdout.decode("utf-8", errors="replace")
 
+    clients = ("first", "second")
+
+    def identities():
+        rows = [tmux("display-message", "-p", "-t", name + ":0.0",
+                     "#{pane_pid} #{pane_tty}").split() for name in clients]
+        if (any(len(row) != 2 or not row[0].isdigit() or not row[1].startswith("/dev/pts/") for row in rows)
+                or rows[0][0] == rows[1][0] or rows[0][1] == rows[1][1]):
+            raise AssertionError("two different terminal processes required")
+        return rows
+
     def observe(phase, *, panel):
         deadline = time.monotonic() + (8 if phase == "barrier" else 20)
-        frame = None
+        frames = {}
         while time.monotonic() < deadline:
-            frame = indicators(tmux("capture-pane", "-p", "-t", "probe:0.0"))
-            if matches(frame, panel):
-                print(json.dumps({"screen": phase, **frame}), flush=True)
+            frames = {name: indicators(tmux("capture-pane", "-p", "-t", name + ":0.0"))
+                      for name in clients}
+            if all(matches(frame, panel) for frame in frames.values()):
+                if identities() != original:
+                    raise AssertionError("terminal process changed")
+                print(json.dumps({"screen": phase, "clients": frames}), flush=True)
                 return
-            if phase == "barrier" and any(frame[label] for label in LABELS):
+            if phase == "barrier" and any(frame[label] for frame in frames.values() for label in LABELS):
                 break
             time.sleep(0.1)
-        raise AssertionError(f"unexpected screen at {phase}: {frame}")
+        raise AssertionError(f"unexpected screen at {phase}: {frames}")
 
     try:
-        tmux("new-session", "-d", "-x", "160", "-y", "48", "-s", "probe",
-             str(binary), "--server", base, "--session", session)
+        for name in clients:
+            tmux("new-session", "-d", "-x", "160", "-y", "48", "-s", name,
+                 str(binary), "--server", base, "--session", session)
+        original = identities()
         yield observe
     finally:
         # Even a client timeout during startup may leave the private server alive.
@@ -101,7 +140,7 @@ def terminal_server(binary, project, env):
                                        {"Authorization": authorization, "Content-Type": "application/json"})
                     response = connection.getresponse()
                     if not 200 <= response.status < 300:
-                        raise RuntimeError(f"unexpected fixture status: {response.status}")
+                        raise HTTPError(path, response.status, "fixture status", None, BytesIO(response.read(8193)))
                     payload = response.read()
                     return json.loads(payload) if payload else None
                 finally:
