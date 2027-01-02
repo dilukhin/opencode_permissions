@@ -1,0 +1,141 @@
+"""OP95 offline checks. The disposable server is exercised only by its Windows workflow."""
+import ast
+from dataclasses import replace
+from pathlib import Path
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parent / "curator_shadow"
+sys.path.insert(0, str(ROOT))
+try:
+    from observer import Binding, Event, Key, replay
+    from verify import audit, synthetic, verify_live
+finally:
+    sys.path.pop(0)
+
+
+class ShadowTest(unittest.TestCase):
+    def test_closed_corpus(self):
+        result = synthetic()
+        self.assertEqual(result["groups"], 20)
+        self.assertEqual(result["injected"], 8)
+        self.assertEqual(result["extra_escalations"] + result["missed_escalations"], 0)
+
+    def test_observer_has_no_transport_or_oracle(self):
+        tree = ast.parse((ROOT / "observer.py").read_text(encoding="utf-8"))
+        self.assertEqual([node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)],
+                         ["dataclasses"])
+        self.assertFalse(any(isinstance(node, ast.Import) for node in ast.walk(tree)))
+
+    def test_missing_and_false_success(self):
+        with self.assertRaises(AssertionError):
+            audit((Event("open"),), 2, {}, 12)
+        with self.assertRaises(AssertionError):
+            audit((Event("result", value="model_claim", sequence=1),), 1,
+                  {"outcomes": {Key(): "verified"}}, 18)
+
+    def test_no_inheritance_after_rebinding(self):
+        start = Event("open", binding=Binding(action="directory", goal="backup", target="archive"))
+        for attr in ("job", "operation", "attempt", "route", "actor", "policy", "part", "message"):
+            new = replace(start.binding, **{attr: "another" if attr == "actor" else 9})
+            state = replay((start, replace(start, name="tick"), replace(start, binding=new),
+                            replace(start, name="tick")), True)
+            self.assertEqual(state.conflicts, {start.key})
+            self.assertFalse(state.delivered or state.signals or state.pending)
+
+    def test_minimum_fields(self):
+        for item in ("part", "message", "operation", "attempt", "job", "policy", "route", "target"):
+            e = Event("open", binding=Binding(action="directory", **{item: 0}))
+            state = replay([e], True)
+            self.assertEqual(state.unknown, {e.key})
+            self.assertFalse(state.reviews)
+
+    def test_split_identity(self):
+        a = Event("open")
+        for field in ("project", "server", "generation", "session", "kind", "request"):
+            b = replace(a, key=replace(a.key, **{field: "form" if field == "kind" else 2}))
+            state = replay([a, b, replace(a, name="closed")], True)
+            self.assertEqual(set(state.pending), {b.key})
+
+    def test_live_oracle_does_not_accept_missing_or_swapped_input(self):
+        q = [("open", "permission", 0), ("closed", "permission", 0),
+             ("open", "form", 1), ("closed", "form", 1), ("done", "task", 2)]
+        traces = ([("read", [("done", "task", 0)])] * 2 + [("question", q)] * 2
+                  + [("deny", [("deny", "task", 0)])] * 2) * 2
+        traces = [((i//6, tool, ("first", "repeat")[i % 2]),
+                   [(seq, *row, i+1, 0, 0) if tool == "deny" else (seq, *row, i+1, 5, 6)
+                    for seq, row in enumerate(rows, 1)]) for i, (tool, rows) in enumerate(traces)]
+        counts = [len(rows) for _, rows in traces]
+        self.assertEqual(verify_live(traces, counts), 8)
+        pair, q = traces[2]
+        with self.assertRaisesRegex(AssertionError, "substituted session"):
+            verify_live(traces[:2] + [traces[3], traces[2]] + traces[4:], counts)
+        for faulty in [q[:-1], list(reversed(q)), q[:1]+[(2, "closed", "permission", 1, 3, 5, 6)]+q[2:],
+                       q[:1]+[q[1][:-1]+(99,)]+q[2:], [(4, *q[0][1:])]+q[1:]]:
+            with self.assertRaises(AssertionError):
+                verify_live(traces[:2] + [(pair, faulty)] + traces[3:], counts)
+
+    def test_disconnect_before_open_and_discard_late_advice(self):
+        e = Event("open", binding=Binding(action="directory", goal="backup", target="archive"))
+        for reason in ("verified", "model_claim"):
+            state = replay([e, replace(e, name="result", value=reason), replace(e, name="tick")], True)
+            self.assertFalse(state.signals or state.pending or state.delivered)
+            self.assertEqual(bool(state.outcomes), reason == "verified")
+        state = replay([replace(e, name="disconnect"), e, replace(e, name="tick")], True)
+        self.assertFalse(state.signals or state.pending or state.delivered)
+
+    def test_result_cannot_replace_missing_binding_or_recovery(self):
+        for shadow in (False, True):
+            start = Event("open")
+            ok = replace(start, name="result", value="verified")
+            lost = replace(start, name="disconnect")
+            for bad in (Binding(message=0), Binding(part=0), Binding(scoped=False),
+                        Binding(complete=False), Binding(job=0)):
+                unbound = replace(ok, binding=bad)
+                for events in ((unbound,), (replace(start, binding=bad), unbound)):
+                    state = replay(events, shadow)
+                    self.assertEqual(state.unknown, {start.key})
+                    self.assertFalse(state.outcomes)
+            for events in ((start, lost, ok), (start, lost, Event("closed"), ok),
+                           (replace(ok, value="model_claim"), ok)):
+                state = replay(events, shadow)
+                self.assertEqual(state.unknown, {start.key})
+                self.assertFalse(state.outcomes)
+            recovered = replace(ok, name="recovered")
+            state = replay((start, lost, ok, recovered, ok), shadow)
+            self.assertEqual(state.recovered, {start.key})
+            self.assertFalse(state.outcomes or state.unknown)
+
+    def test_timeout_does_not_invalidate_independent_result(self):
+        e = Event("open", binding=Binding(action="directory"))
+        state = replay((e, replace(e, name="tick", elapsed_ms=2000),
+                        replace(e, name="result", value="verified")), True)
+        self.assertEqual(state.outcomes, {e.key: "verified"})
+        self.assertFalse(state.unknown or state.delivered)
+
+    def test_permission_closure_is_not_operation_completion(self):
+        start = Event("open", binding=Binding(action="shell", expected_hash="a"*64))
+        closed = replace(start, name="closed")
+        result = replace(start, name="result", steps=("file", "hash", "version"), digest="a"*64)
+        recovery = replace(start, name="recovered", value="verified")
+        for shadow in (False, True):
+            for reason in ("disconnect", "save_failed"):
+                gap = replace(start, name=reason)
+                for middle in ((gap, closed), (closed, gap)):
+                    events = (start, *middle, result)
+                    state = replay(events, shadow)
+                    self.assertFalse(state.outcomes or state.signals or state.delivered)
+                    self.assertEqual(state.unknown, {start.key})
+                    state = replay((*events, recovery, result), shadow)
+                    self.assertFalse(state.outcomes or state.unknown or state.suspended)
+                    self.assertEqual(state.recovered, {start.key})
+                state = replay((start, closed, result, gap, result), shadow)
+                self.assertEqual(state.outcomes, {start.key: "verified"})
+                self.assertFalse(state.unknown or state.suspended)
+
+    def test_withdrawal_after_recovery(self):
+        for reason in ("revoked", "expired", "recipient_changed"):
+            events = (Event("open"), Event("disconnect"), Event("recovered", value="verified"),
+                      Event(reason), Event("result", value="verified"))
+            state = replay(events, True)
+            self.assertFalse(state.outcomes or state.recovered or state.delivered)
