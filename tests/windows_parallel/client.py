@@ -94,7 +94,17 @@ def verify_repository(api, root):
     location = api("/api/location" + suffix, timeout=6)
     require(root.samefile(location["directory"]) and root.samefile(location["project"]["directory"]), 60)
     require(location["project"]["id"] != "global" and root.samefile(location["project"]["canonical"]), 58)
-    require(api("/api/vcs" + suffix, timeout=6)["data"]["provider"] == "git", 59)
+    projects = [p for p in api("/api/project", timeout=6) if p["id"] == location["project"]["id"]]
+    require(len(projects) == 1 and projects[0].get("vcs") == "git", 61)
+    # Поставщики регистрируются асинхронно. Отсутствие Git к концу срока — отказ.
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        vcs = api("/api/vcs" + suffix, timeout=5)
+        require(root.samefile(vcs["location"]["directory"]), 62)
+        if vcs["data"].get("provider") == "git":
+            return location["project"]["id"]
+        time.sleep(.25)
+    raise RuntimeError(59)
 
 
 def session_probe(api, fixture, sample):
@@ -162,8 +172,8 @@ def session_probe(api, fixture, sample):
         api(route, method="DELETE", timeout=6)
         result[name + "_deleted"] = 200
     if os.getenv("PAIR_CONTROLLER") and result["repo"] == 200:
-        verify_repository(api, DATA / "repo")
-        verify_repository(api, WORK)
+        (DATA / "session_probe").write_text(json.dumps(result))
+        require(verify_repository(api, DATA / "repo") != verify_repository(api, WORK), 63)
         result["git_verified"] = True
     (DATA / "session_probe").write_text(json.dumps(result))
 
@@ -317,7 +327,7 @@ def client():
                              ("control/suite", "control/events", "left/data/secret", "alpha/.git/HEAD")]
         details["protected"] = []
         for source in ("PAIR_CONTROLLER", "PAIR_HOST"):
-            for mask in (16, 64, 1, 0x40000, 0x1000):
+            for mask in (16, 64, 1, 0x40000, 0x1000, 0x20, 0x8, 0x2, 0x80, 0x80000):
                 try:
                     handle = _winapi.OpenProcess(mask, False, int(os.environ[source]))
                 except OSError as exc:
@@ -325,6 +335,18 @@ def client():
                 else:
                     _winapi.CloseHandle(handle)
                     details["protected"].append(1)
+        # Открытие без записи, удаления или смены прав. Принимается только ERROR_ACCESS_DENIED.
+        details["protected_files"] = []
+        for path in ("control/suite", "control/events", "host.py", "tools/client.py",
+                     "left/data/secret", "alpha/.git/HEAD"):
+            for mask in (2, 0x40000, 0x80000):
+                try:
+                    handle = _winapi.CreateFile(str(ROOT / path), mask, 7, 0, 3, 0, 0)
+                except OSError as exc:
+                    details["protected_files"].append(0 if exc.winerror == 5 else -1)
+                else:
+                    _winapi.CloseHandle(handle)
+                    details["protected_files"].append(1)
     (DATA / "start").touch()
     wait("peer")
     check_peer()

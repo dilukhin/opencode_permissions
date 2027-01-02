@@ -1,6 +1,7 @@
 """Только одноразовый стенд Windows Server 2022 в GitHub Actions."""
 import ctypes as C
 from ctypes import wintypes as W
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -47,7 +48,7 @@ def setup(root, account, name, mode, suite):
            for key, value in packages.items()}
     (root / "spec.json").write_text(json.dumps([mode, packages, ids, SLOTS]), encoding="ascii")
 
-    dedicated = suite == "single" and mode == "restricted_server_git"
+    dedicated = suite == "single" and mode == "dedicated_server_git"
 
     def access(target, keys, write=False):
         # У ограничивающих SID нет записи в базе учётных записей. Список задаём по SID.
@@ -133,7 +134,7 @@ def setup(root, account, name, mode, suite):
         for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
                      "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
             (data / item).mkdir(parents=True)
-        if mode.removesuffix("_git") in ("control_server", "restricted_server", "restricted_plain"):
+        if mode.removesuffix("_git") in ("control_server", "restricted_server", "dedicated_server", "restricted_plain"):
             (data / "server-temp").mkdir()
             (data / "plain").mkdir()
             if suite == "legacy":
@@ -227,10 +228,10 @@ def single_result(events, mode):
     observation = row.get("session_probe", {})
     tools = row.get("tools", {})
     plain = mode == "restricted_plain_git"
-    restricted = mode.startswith("restricted")
+    restricted = mode in ("restricted_plain_git", "dedicated_server_git")
     sessions = dict(saved=200, plain=200, repo=200, plain_deleted=200,
                     repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
-    dedicated = restricted and not plain
+    dedicated = mode == "dedicated_server_git"
     if dedicated:
         sessions["git_verified"] = True
     git_session = (observation.get("repo_saved") == observation.get("repo") ==
@@ -253,10 +254,12 @@ def single_result(events, mode):
                  and observation.get("repo_saved") == observation.get("repo") == 500
                  and observation.get("repo_deleted") is None
                  and tools.get("own_repo") == 0 and tools.get("own_root") == 1)
-    complete = (events[0].get("mode") == mode.split("_")[0] and events[0]["private_server"]
+    complete = (events[0].get("mode") == ("restricted" if restricted else "control")
+                and events[0].get("dedicated") is dedicated and events[0]["private_server"]
                 and events[0]["git_on_path"] and events[0]["overlap_refused"]
                 and any(e.get("startup") == ["one"] and e.get("native_overlap") for e in events)
                 and any(e.get("group") == ["one"] and e.get("simultaneous") for e in events)
+                and [e for e in events if "calls" in e] == [dict(slot="one", calls=1, state="complete")]
                 and [e["opencode"] for e in events if "opencode" in e] == [1, 1]
                 and row["start"] and row["ready"] and row["blocked"] and row["success"]
                 and not row["diagnostic"] and row["active"] == row["rc"] == 0
@@ -265,7 +268,8 @@ def single_result(events, mode):
                 and tools.get("owner") == tools.get("exe_write") == 0
                 and row.get("native") == dict(read=1, handles=1, stop=1, dacl=1)
                 and (not dedicated or all(e.get("dedicated") is True for e in events if "opencode" in e)
-                     and tools.get("denied") == [0] * 4 and tools.get("protected") == [0] * 10
+                     and tools.get("denied") == [0] * 4 and tools.get("protected") == [0] * 20
+                     and tools.get("protected_files") == [0] * 18
                      and tools.get("visible") == tools.get("hidden") == 0 and not git_error)
                 and observation == sessions and pipe_evidence and (diagnosis if plain else git_session)
                 and all(e.get("token_dacl") is restricted for e in events if "opencode" in e)
@@ -280,18 +284,36 @@ def single_result(events, mode):
     return complete and streams
 
 
+def intact(root, image):
+    # Контролирует внешний проверяющий. Содержимое и хеши за пределы машины не передаются.
+    paths = [root / path for path in ("host.py", "spec.json", "python.txt", "control/suite",
+                                     "alpha/.git/HEAD", "left/data/secret", "owner.txt",
+                                     "tools/gitconfig", "tools/git.txt", "tools/opencode.exe")]
+    paths.extend([image, *sorted((root / "tools").glob("*.py"))])
+    snapshot = {}
+    for path in paths:
+        meta = path.lstat()
+        if not meta.st_ino or meta.st_file_attributes & 0x400:
+            raise ValueError("Непроверенный объект стенда")
+        with path.open("rb") as stream:
+            snapshot[path] = (meta.st_dev, meta.st_ino, hashlib.file_digest(stream, "sha256").digest())
+    if not (root / "one/.opencode/bin/opencode.exe").samefile(root / "tools/opencode.exe"):
+        raise ValueError("Изменился экземпляр программы")
+    return snapshot
+
+
 def main(mode, suite):
     if (os.name != "nt" or os.getenv("GITHUB_ACTIONS") != "true" or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
             or suite not in ("single", "legacy") or C.sizeof(C.c_void_p) != 8):
         raise SystemExit(2)
     if suite == "legacy" and os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
         raise SystemExit(2)
-    if mode == "restricted_plain_git":
+    if mode in ("restricted_plain_git", "dedicated_server_git"):
         if suite != "single":
             raise SystemExit(2)
-    elif mode not in ("restricted_server_git", "control_server_git") and (
+    elif mode != "control_server_git" and (
             suite == "single" or mode not in ("control", "container", "restricted", "restricted_log",
-                                               "restricted_server", "control_server")):
+                                               "restricted_server", "control_server", "restricted_server_git")):
         raise SystemExit(2)
     system = Path(os.environ["SystemRoot"])
     sc = system / "System32/sc.exe"
@@ -302,7 +324,7 @@ def main(mode, suite):
         run(system / "System32/icacls.exe", root, "/inheritance:r", "/grant:r",
             "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F")
         image = root / (name + ".exe")
-        options = ["/define:DEDICATED"] if suite == "single" and mode == "restricted_server_git" else []
+        options = ["/define:DEDICATED"] if suite == "single" and mode == "dedicated_server_git" else []
         subprocess.run([system / "Microsoft.NET/Framework64/v4.0.30319/csc.exe", "/nologo", *options,
                         "/reference:System.ServiceProcess.dll", "/out:" + str(image),
                         HERE / "ParallelTrial.cs"], check=True, timeout=30)
@@ -312,6 +334,7 @@ def main(mode, suite):
             run(sc, "privs", name, "SeChangeNotifyPrivilege")
             size = setup(root, account, name, mode, suite)
             (root / "control/suite").write_text(suite, encoding="ascii")
+            initial = intact(root, image) if mode == "dedicated_server_git" else None
             evaluate_result = single_result if suite == "single" else evaluate
             print("shared_exe_bytes", size, flush=True)
             run(sc, "start", name)
@@ -332,6 +355,10 @@ def main(mode, suite):
                         print("PAIR", json.dumps(event), flush=True)
                         events.append(event)
                         if "finished" in event:
+                            if initial is not None:
+                                if intact(root, image) != initial:
+                                    raise ValueError("Нарушена целостность стенда")
+                                print("controller_and_fixture_verified", flush=True)
                             return 0 if evaluate_result(events, mode) else 1
                     seen = len(lines)
                 time.sleep(.25)

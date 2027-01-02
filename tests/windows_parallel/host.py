@@ -608,7 +608,9 @@ if __name__ == "__main__":
             raise RuntimeError("service")
         MODE, PACKAGES, IDS, PROJECTS = json.loads((ROOT / "spec.json").read_bytes())
         SINGLE = (ROOT / "control/suite").read_text(encoding="ascii") == "single"
-        DEDICATED = SINGLE and MODE == "restricted_server_git"
+        DEDICATED = SINGLE and MODE == "dedicated_server_git"
+        if DEDICATED:
+            MODE = "restricted_server_git"
         if DEDICATED:
             # Запретить клиенту открывать процесс координатора, в том числе как владельцу.
             acl = "D:P(D;;GA;;;RC)(D;;WDWO;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)"
@@ -643,7 +645,7 @@ if __name__ == "__main__":
         sample = ROOT / PROJECTS["one"] if DEDICATED else ROOT / "alpha"
         if roots_ok([sample, sample / ".git"]) or roots_ok([sample, sample]):
             raise ValueError("overlap")
-        emit(mode=MODE, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER, git_on_path=GIT_PATH)
+        emit(mode=MODE, dedicated=DEDICATED, service=True, overlap_refused=True, stderr_inherited=PRINT_LOGS, private_server=PRIVATE_SERVER, git_on_path=GIT_PATH)
         passed = True
         groups = [("one",)] if SINGLE else [
             ("one",), ("left", "right"), ("again",), ("first", "second"), ("fault", "stable")]
