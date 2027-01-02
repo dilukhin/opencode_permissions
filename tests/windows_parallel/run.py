@@ -1,4 +1,5 @@
 """Только одноразовый стенд Windows Server 2022 в GitHub Actions."""
+from contextlib import ExitStack
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
@@ -46,6 +47,11 @@ def setup(root, account, name, mode, suite):
     ids = {key: sid(value) if mode == "container" else
            "S-1-5-21-" + "-".join(str(secrets.randbits(30)) for _ in range(3)) + "-1100"
            for key, value in packages.items()}
+    shared = mode == "shared_server_git"
+    if shared:
+        result = run(system / "sc.exe", "showsid", name)
+        (service_sid,) = re.findall(rb"S-1-5-80-(?:[0-9]+-){4}[0-9]+", result.stdout)
+        ids["one"] = service_sid.decode("ascii")
     (root / "spec.json").write_text(json.dumps([mode, packages, ids, SLOTS]), encoding="ascii")
 
     dedicated = suite == "single" and mode == "dedicated_server_git"
@@ -66,7 +72,7 @@ def setup(root, account, name, mode, suite):
                 raise C.WinError(C.get_last_error())
         finally:
             C.windll.kernel32.LocalFree(descriptor)
-        if not dedicated or "one" in keys:
+        if not shared and (not dedicated or "one" in keys):
             run(acl, target, "/grant", account + ":" + ("(OI)(CI)" if inherit else "") + ("M" if write else "RX"))
         if write:
             run(acl, target, "/setintegritylevel", "(OI)(CI)L")
@@ -105,7 +111,7 @@ def setup(root, account, name, mode, suite):
     ctl = root / "control"
     ctl.mkdir()
     run(acl, ctl, "/grant", account + ":(OI)(CI)M")
-    if dedicated:
+    if dedicated or shared:
         run(acl, ctl, "/deny", "*S-1-5-12:(OI)(CI)F")
         (ctl / "events").touch()
     for path in (root / "spec.json", root / "python.txt", root / (name + ".exe"), root / "host.py"):
@@ -119,7 +125,7 @@ def setup(root, account, name, mode, suite):
             dest = dest / "source"
             dest.mkdir()
         (dest / "common.txt").write_bytes(b"fixture")
-        if not dedicated or project != "solo":
+        if not (dedicated or shared) or project != "solo":
             run(shutil.which("git.exe"), "init", "-q", "--initial-branch=fixture", str(dest))
     for k, project in SLOTS.items():
         home = root / k
@@ -134,7 +140,7 @@ def setup(root, account, name, mode, suite):
         for item in ("toolchain/log", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME/opencode",
                      "XDG_CONFIG_HOME/opencode", "XDG_CACHE_HOME/opencode", "XDG_STATE_HOME/opencode"):
             (data / item).mkdir(parents=True)
-        if mode.removesuffix("_git") in ("control_server", "restricted_server", "dedicated_server", "restricted_plain"):
+        if mode.removesuffix("_git") in ("control_server", "restricted_server", "dedicated_server", "shared_server", "restricted_plain"):
             (data / "server-temp").mkdir()
             (data / "plain").mkdir()
             if suite == "legacy":
@@ -228,11 +234,12 @@ def single_result(events, mode):
     observation = row.get("session_probe", {})
     tools = row.get("tools", {})
     plain = mode == "restricted_plain_git"
-    restricted = mode in ("restricted_plain_git", "dedicated_server_git")
+    restricted = mode in ("restricted_plain_git", "dedicated_server_git", "shared_server_git")
     sessions = dict(saved=200, plain=200, repo=200, plain_deleted=200,
                     repo_deleted=200, plain_saved=200, repo_saved=200, work="verified")
     dedicated = mode == "dedicated_server_git"
-    if dedicated:
+    shared = mode == "shared_server_git"
+    if dedicated or shared:
         sessions["git_verified"] = True
     git_session = (observation.get("repo_saved") == observation.get("repo") ==
                    observation.get("repo_deleted") == 200)
@@ -244,7 +251,8 @@ def single_result(events, mode):
         # Отдельная отрицательная проба в соседнем Git. Её исход не подтверждает
         # работоспособность основного сценария Git и не меняет его вердикт.
         sessions.update(repo_saved=500, repo=500, repo_deleted=None)
-    pipe_evidence = (tools.get("default_acl") == [1, 0] and tools.get("explicit_acl") == [1, 1]
+    pipe_evidence = (tools.get("default_acl") == ([0, 1] if shared else [1, 0])
+                     and tools.get("explicit_acl") == ([0, 1] if shared else [1, 1])
                      and tools.get("pipe") == tools.get("pipe_dac") == (5 if plain else 0)
                      and tools.get("pipe_private") == 0)
     # 0 означает побайтовое совпадение с прямой проверкой Git, 41 — EPERM до запуска.
@@ -256,6 +264,7 @@ def single_result(events, mode):
                  and tools.get("own_repo") == 0 and tools.get("own_root") == 1)
     decisions = [e for e in events if "calls" in e or "state" in e]
     complete = (events[0].get("mode") == ("restricted" if restricted else "control")
+                and events[0].get("shared") is shared
                 and events[0].get("dedicated") is dedicated and events[0]["private_server"]
                 and events[0]["git_on_path"] and events[0]["overlap_refused"]
                 and any(e.get("startup") == ["one"] and e.get("native_overlap") for e in events)
@@ -269,7 +278,8 @@ def single_result(events, mode):
                 and all(tools.get(name) == 1 for name in ("git_found", "tty", "python", "git", "own"))
                 and tools.get("owner") == tools.get("exe_write") == 0
                 and row.get("native") == dict(read=1, handles=1, stop=1, dacl=1)
-                and (not dedicated or all(e.get("dedicated") is True for e in events if "opencode" in e)
+                and (not (dedicated or shared) or all(e.get("dedicated") is dedicated
+                     and e.get("shared") is shared for e in events if "opencode" in e)
                      and tools.get("denied") == [0] * 4 and tools.get("protected") == [0] * 20
                      and tools.get("protected_files") == [0] * 18
                      and tools.get("visible") == tools.get("hidden") == 0 and not git_error)
@@ -310,7 +320,7 @@ def main(mode, suite):
         raise SystemExit(2)
     if suite == "legacy" and os.getenv("GITHUB_EVENT_NAME") != "workflow_dispatch":
         raise SystemExit(2)
-    if mode in ("restricted_plain_git", "dedicated_server_git"):
+    if mode in ("restricted_plain_git", "dedicated_server_git", "shared_server_git"):
         if suite != "single":
             raise SystemExit(2)
     elif mode != "control_server_git" and (
@@ -321,22 +331,36 @@ def main(mode, suite):
     sc = system / "System32/sc.exe"
     name = "PairTest" + secrets.token_hex(12)
     account = "NT SERVICE\\" + name
-    with tempfile.TemporaryDirectory(prefix="pair-test-", dir=os.environ["ProgramData"]) as tmp:
+    shared = mode == "shared_server_git"
+    with ExitStack() as stack, tempfile.TemporaryDirectory(prefix="pair-test-", dir=os.environ["ProgramData"]) as tmp:
         root = Path(tmp)
         run(system / "System32/icacls.exe", root, "/inheritance:r", "/grant:r",
             "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F")
         image = root / (name + ".exe")
         options = ["/define:DEDICATED"] if suite == "single" and mode == "dedicated_server_git" else []
+        if shared:
+            options = ["/define:SHARED"]
         subprocess.run([system / "Microsoft.NET/Framework64/v4.0.30319/csc.exe", "/nologo", *options,
                         "/reference:System.ServiceProcess.dll", "/out:" + str(image),
                         HERE / "ParallelTrial.cs"], check=True, timeout=30)
         shutil.copyfile(HERE / "host.py", root / "host.py")
-        run(sc, "create", name, "binPath=", '"' + str(image) + '"', "start=", "demand", "obj=", account)
+        if shared:
+            sys.path.insert(0, str(HERE))
+            try:
+                import fixture_account
+            finally:
+                sys.path.pop(0)
+            login, secret = stack.enter_context(fixture_account.temporary(name))
+            fixture_account.register(name, image, login, secret)
+        else:
+            run(sc, "create", name, "binPath=", '"' + str(image) + '"', "start=", "demand", "obj=", account)
         try:
             run(sc, "privs", name, "SeChangeNotifyPrivilege")
+            if shared:
+                run(sc, "sidtype", name, "unrestricted")
             size = setup(root, account, name, mode, suite)
             (root / "control/suite").write_text(suite, encoding="ascii")
-            initial = intact(root, image) if mode == "dedicated_server_git" else None
+            initial = intact(root, image) if mode == "dedicated_server_git" or shared else None
             evaluate_result = single_result if suite == "single" else evaluate
             print("shared_exe_bytes", size, flush=True)
             run(sc, "start", name)

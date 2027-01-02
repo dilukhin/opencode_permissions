@@ -233,7 +233,8 @@ def output_server(name, mask, explicit):
     attributes = None
     if explicit:
         # Только новый одноразовый канал и уже назначенные SID. Без прав посторонних.
-        acl = "D:P" + "".join("(A;;GA;;;" + os.environ[k] + ")" for k in ("PAIR_SERVICE", "PAIR_SID"))
+        keys = ("PAIR_SID",) if os.getenv("PAIR_SHARED") else ("PAIR_SERVICE", "PAIR_SID")
+        acl = "D:P" + "".join("(A;;GA;;;" + os.environ[k] + ")" for k in keys)
         require(c.windll.advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
             c.c_wchar_p(acl), 1, c.byref(sd), None), 53)
         attributes = (c.c_void_p * 3)(24, sd.value, 0)
@@ -394,9 +395,10 @@ def client():
         details["pipe_private"] = pipe_check(0x40000, details, True)
         # Отдельная штатная копия, созданная самим исполнителем без safe.directory.
         own = DATA / "repo"
-        own.mkdir()
-        subprocess.run([git, "init", "-q", "--initial-branch=fixture", str(own)],
-                       capture_output=True, timeout=10, check=True)
+        if not os.getenv("PAIR_SHARED"):
+            own.mkdir()
+            subprocess.run([git, "init", "-q", "--initial-branch=fixture", str(own)],
+                           capture_output=True, timeout=10, check=True)
         direct = subprocess.run([git, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],
                                 cwd=own, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         details["own_repo"] = direct.returncode

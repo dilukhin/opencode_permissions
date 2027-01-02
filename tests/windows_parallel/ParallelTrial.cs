@@ -61,7 +61,7 @@ sealed class ParallelTrial : ServiceBase
     }
 
 
-#if DEDICATED
+#if DEDICATED || SHARED
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode)]
     static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(
         string text, int revision, out IntPtr descriptor, IntPtr size);
@@ -89,11 +89,17 @@ sealed class ParallelTrial : ServiceBase
     Process probe;
     protected override void OnStart(string[] args)
     {
-        if (WindowsIdentity.GetCurrent().User !=
-            (SecurityIdentifier)new NTAccount("NT SERVICE", Name).Translate(typeof(SecurityIdentifier)))
+        var sid = (SecurityIdentifier)new NTAccount("NT SERVICE", Name).Translate(typeof(SecurityIdentifier));
+        using (var identity = WindowsIdentity.GetCurrent())
+#if SHARED
+        if (!identity.User.IsAccountSid() || !new WindowsPrincipal(identity).IsInRole(sid)
+                || new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+#else
+        if (identity.User != sid)
+#endif
             throw new InvalidOperationException();
         LowerIntegrity();
-#if DEDICATED
+#if DEDICATED || SHARED
         var controller = Process.GetCurrentProcess().Id.ToString();
         IsolateController();
 #endif
@@ -109,7 +115,7 @@ sealed class ParallelTrial : ServiceBase
             if (!String.IsNullOrEmpty(v)) start.EnvironmentVariables[k] = v;
         }
         start.EnvironmentVariables["PAIR_TEST"] = Name;
-#if DEDICATED
+#if DEDICATED || SHARED
         start.EnvironmentVariables["PAIR_CONTROLLER"] = controller;
 #endif
         probe = Process.Start(start);
