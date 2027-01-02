@@ -70,7 +70,9 @@ def exercise(api, root, project):
                   "missing or repeated synthetic ask")
             seen.add(item["id"])
             reject(item)
-        check(trace() == baseline, "evaluation count")
+        check(trace() == baseline and not any(p["type"] == "tool" for m in messages()
+                                                if m["type"] == "assistant" for p in m["content"]),
+              "evaluation count or premature execution")
 
         # A controlled model requests one read. Keep the evaluation hook open while
         # a second API request checks the actual list of pending permissions.
@@ -89,7 +91,8 @@ def exercise(api, root, project):
         until(lambda: any(m["type"] == "idle" for m in messages()))
         parts = [p for m in messages() if m["type"] == "assistant" for p in m["content"] if p["type"] == "tool"]
         check(len(parts) == 1 and parts[0]["id"] == part["id"] and
-              parts[0]["state"]["status"] != "completed", "unexpected completion")
+              parts[0]["state"]["status"] == "error", "missing terminal refusal")
+        check(trace() == inside + ["returned-ask"], "extra tool or check after rejection")
         check(not api(saved)["data"] and not pending() and not api(route + "/form")["data"], "residual state")
     finally:
         print(json.dumps({"events": trace()}), flush=True)

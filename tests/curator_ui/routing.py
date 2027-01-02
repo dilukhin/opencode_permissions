@@ -12,7 +12,7 @@ class Request:
     kind: str
     request: str
     operation: str
-    attempt: int
+    attempt: str
     source: str
     action: str
     target: str
@@ -21,8 +21,8 @@ class Request:
     def valid(self):
         return (self.kind in ("permission", "form")
                 and all(type(getattr(self, f.name)) is str and getattr(self, f.name).strip()
-                        for f in fields(self) if f.name not in ("attempt", "generation"))
-                and all(type(n) is int and n > 0 for n in (self.generation, self.attempt)))
+                        for f in fields(self) if f.name != "generation")
+                and type(self.generation) is int and self.generation > 0)
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,7 @@ class Node:
         self.started = False
         self.starts = 0
         self.entries = {}
+        self.generations = {}
 
     def open(self, request, connection, clock, deadline, *, delegated=False,
              mandatory=False, effect="ask", available=True):
@@ -61,36 +62,35 @@ class Node:
         identity = (request.server, request.generation, request.project,
                     request.session, request.kind, request.request)
         with self.lock:
-            status = self._attach(request, connection, available)
-            if status == "blocked":
+            if not (connection.verified is True and type(connection.generation) is int and
+                    (request.server, request.generation, request.project) ==
+                    (connection.server, connection.generation, connection.project)):
                 return None
+            current = self.generations.get(request.server, 0)
+            if request.generation < current:
+                return None
+            if request.generation > current:
+                for old in self.entries.values():
+                    if old.request.server == request.server:
+                        old.revoke(old.request)
+                self.generations[request.server] = request.generation
             previous = self.entries.get(identity)
-            if previous is not None:
-                if previous.request != request or effect != "ask":
+            if effect != "ask" or (previous and previous.request != request):
+                if previous:
                     previous.revoke(previous.request)
-                    return None
-                if status != "attached" or mandatory is not False or delegated is not True:
-                    previous.disconnect()
-                return previous
-            if effect != "ask":
                 return None
-            assigned = (status == "attached" and delegated is True
-                        and mandatory is False and request.kind == "permission")
+            attached = available is True and connection.exclusive is True
+            if attached and not self.started:
+                self.starts += 1
+                self.started = True
+            assigned = (attached and delegated is True and mandatory is False
+                        and request.kind == "permission" and type(deadline) is int)
+            if previous is not None:
+                previous.reattach(available, assigned, deadline)
+                return previous
             item = _Stop(request, clock, deadline, "queued" if assigned else "owner")
             self.entries[identity] = item
             return item
-
-    def _attach(self, request, connection, available):
-        if not (connection.verified is True and type(connection.generation) is int and
-                (request.server, request.generation, request.project) ==
-                (connection.server, connection.generation, connection.project)):
-            return "blocked"
-        if available is not True or connection.exclusive is not True:
-            return "owner"
-        if not self.started:
-            self.starts += 1
-            self.started = True
-        return "attached"
 
 
 CONTROLS = ("details", "takeover", "stop")
@@ -120,11 +120,14 @@ class _Stop:
         self.answer = None
         self.state = state
 
-    def disconnect(self):
+    def reattach(self, available, assigned, deadline):
         with self.lock:
             if self.state in ("queued", "review", "specialist"):
-                self._move("owner")
-            elif self.state == "sent":
+                if not assigned:
+                    self._move("owner")
+                else:
+                    self.deadline = min(self.deadline, deadline)
+            elif available is not True and self.state == "sent":
                 self._move("unknown")
 
     def _move(self, state):
@@ -147,7 +150,7 @@ class _Stop:
         # model below selects the permitted action set. Client buttons confer nothing.
         with self.lock:
             self._refresh()
-            if (not card or self.request != card.request or
+            if (not isinstance(card, Card) or not card.request.valid() or self.request != card.request or
                     self.revision != card.revision or self.state != card.state):
                 return False
             if actor == "service":

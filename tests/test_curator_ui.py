@@ -14,7 +14,7 @@ finally:
     sys.path.pop(0)
 
 
-REQUEST = Request("node", 1, "project", "session", "permission", "id", "task", 1,
+REQUEST = Request("node", 1, "project", "session", "permission", "id", "task", "attempt-1",
                   "message/part", "read", "sample.txt", "policy")
 LINK = Connection("node", 1, "project", True, True)
 
@@ -136,7 +136,7 @@ class ClientTest(unittest.TestCase):
             self.node = Node()
             item = self.active()
             card = item.card()
-            other = replace(REQUEST, **{attr: 2 if attr == "attempt" else "other"})
+            other = replace(REQUEST, **{attr: "attempt-2" if attr == "attempt" else "other"})
             self.assertFalse(item.act(replace(card, request=other), "curator", "once"))
             self.assertIsNone(self.attach(other))
             self.assertFalse(item.act(card, "curator", "once"))
@@ -185,5 +185,32 @@ class ClientTest(unittest.TestCase):
             self.assertTrue(other.act(other.card(), "service", "accept"))
             self.assertFalse(other.act(card, "curator", "once"))
             self.assertFalse(other.revoke(REQUEST))
+        # A newer verified server generation retired the old session everywhere.
+        self.assertEqual(item.card().state, "revoked")
+        self.assertFalse(item.act(card, "curator", "once"))
+        self.assertIsNone(self.attach())
+
+    def test_deadline_cannot_extend_or_become_unbounded_on_reattach(self):
+        item = self.active()
+        old = item.card()
+        for deadline in (3, 60):
+            self.node.open(REQUEST, LINK, lambda: self.now, deadline, delegated=True)
+        self.now = 3
+        self.assertFalse(item.act(old, "curator", "once"))
+        self.assertTrue(item.card().attention)
+        other = self.node.open(replace(REQUEST, session="other"), LINK, lambda: self.now,
+                               float("nan"), delegated=True)
+        self.assertTrue(other.card().attention)
+
+    def test_explicit_revocation_before_and_after_submission(self):
+        item = self.active()
+        card = item.card()
         self.assertTrue(item.revoke(REQUEST))
         self.assertFalse(item.act(card, "curator", "once"))
+        pending = self.attach(replace(REQUEST, session="other"), mandatory=True)
+        self.assertTrue(pending.act(pending.card(), "owner", "once"))
+        self.assertIs(self.attach(pending.request, mandatory=True), pending)
+        self.assertEqual(pending.card().state, "sent")
+        self.assertTrue(pending.revoke(pending.request))
+        self.assertEqual(pending.card().state, "unknown")
+        self.assertFalse(pending.act(pending.card(), "owner", "once"))

@@ -14,6 +14,8 @@ export default {
       if (e.tool === "read" && e.input?.path === "sample.txt") {
         call = {session: e.sessionID, message: e.messageID, id: e.id}
         mark("read-call")
+      } else {
+        mark("unexpected-tool")
       }
     })
     await ctx.permission.hook("evaluate", async e => {
