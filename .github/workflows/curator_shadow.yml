@@ -6,6 +6,13 @@ on:
       - 'tests/curator_shadow/**'
       - 'tests/test_curator_shadow.py'
       - 'docs/curator_shadow_trial_ru.md'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/curator_shadow.yml'
+      - 'tests/curator_shadow/**'
+      - 'tests/test_curator_shadow.py'
+      - 'docs/curator_shadow_trial_ru.md'
 permissions:
   contents: read
 jobs:
@@ -36,7 +43,7 @@ jobs:
       - run: python -I -B -m unittest discover -s tests -p test_curator_shadow.py
       - name: Check archive and compare private server runs
         env:
-          HEAD_REV: ${{ github.event.pull_request.head.sha }}
+          HEAD_REV: ${{ github.event.pull_request.head.sha || github.sha }}
           VERSION: ${{ matrix.version }}
           DIGEST: ${{ matrix.digest }}
         shell: bash
