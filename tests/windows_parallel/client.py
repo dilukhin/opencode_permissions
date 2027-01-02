@@ -281,7 +281,7 @@ def git_streams(git, cwd, reference):
         name = r"\\.\pipe\PairStream-" + os.urandom(16).hex()
         server = output_server(name, 0x40000, True)
         stack.callback(_winapi.CloseHandle, server)
-        require(pipe_acl(server) == [1, 1], 57)
+        require(pipe_acl(server) == ([0, 1] if os.getenv("PAIR_SHARED") else [1, 1]), 57)
         # Дочернему процессу нужен только вывод. Не передаём управление DACL.
         writer = _winapi.CreateFile(name, 0x40000080, 0, 0, 3, 0, 0)
         try:
@@ -405,6 +405,7 @@ def client():
         details["own_root"] = int(direct.returncode == 0 and len(direct.stdout.splitlines()) == 3
                                   and own.samefile(os.fsdecode(direct.stdout.splitlines()[-1])))
         require(details["own_root"] == 1 and not direct.stderr, 56)
+        (DATA / "tools").write_text(json.dumps(details))
         details["bun_streams"] = git_streams(git, own, direct.stdout)
         for label, flags in (("visible", 0), ("hidden", subprocess.CREATE_NO_WINDOW)):
             try:
