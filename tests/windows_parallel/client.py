@@ -237,6 +237,25 @@ def pipe_check(mask, details, explicit=False):
         _winapi.CloseHandle(server)
 
 
+def git_streams(git, cwd, reference):
+    """Тот же Git, тот же корень. Меняется только способ вывода дочернего процесса."""
+    tools = ROOT / "tools"
+    results = {}
+    for mode in ("files", "stdout", "stderr", "both"):
+        out, err = DATA / (mode + ".out"), DATA / (mode + ".err")
+        with out.open("xb") as stdout, err.open("xb") as stderr:
+            run = subprocess.run([tools / "bun.exe", "--no-env-file", tools / "git_streams.mjs", git, mode],
+                                 cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                                 timeout=5, env={**os.environ, "DO_NOT_TRACK": "1"})
+        code = run.returncode
+        if code in (0, 41):
+            wanted = reference if code == 0 else b""
+            if err.stat().st_size or out.stat().st_size != len(wanted) or out.read_bytes() != wanted:
+                code = -1
+        results[mode] = code
+    return results
+
+
 def client():
     details = {"tty": int(sys.stdin.isatty() and sys.stdout.isatty()), "owner": test_file(ROOT / "owner.txt"),
                "exe_write": test_file(BIN, True), "own": test_file(DATA / "secret")}
@@ -293,6 +312,8 @@ def client():
         details["own_repo"] = direct.returncode
         details["own_root"] = int(direct.returncode == 0 and len(direct.stdout.splitlines()) == 3
                                   and own.samefile(os.fsdecode(direct.stdout.splitlines()[-1])))
+        require(details["own_root"] == 1 and not direct.stderr, 56)
+        details["bun_streams"] = git_streams(git, own, direct.stdout)
         for label, flags in (("visible", 0), ("hidden", subprocess.CREATE_NO_WINDOW)):
             try:
                 result = subprocess.run([git, "rev-parse", "--git-dir", "--git-common-dir", "--show-toplevel"],

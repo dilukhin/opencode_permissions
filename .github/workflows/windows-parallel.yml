@@ -41,5 +41,14 @@ jobs:
           Invoke-WebRequest 'https://github.com/anomalyco/opencode/releases/download/v2.4.6/opencode-windows-x64.zip' -OutFile $archive
           if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad') { throw 'Неверная сумма архива' }
           Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'pair-bin')
+      - name: Подготовить одноразовый контроль Bun 1.4.4 без установки
+        if: ${{ !inputs.legacy }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path $env:RUNNER_TEMP 'pair-bun.zip'
+          Invoke-WebRequest 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne 'cd2c0fccc78f3ede1f50ca827a15f063eda13d4d150a3d0674f4f6e323d864a5') { throw 'Неверная сумма архива Bun' }
+          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $env:RUNNER_TEMP 'pair-bun')
       - name: Сравнить одноразовые запуски
         run: python -I -B -X utf8 tests/windows_parallel/run.py ${{ matrix.mode }} ${{ inputs.legacy && 'legacy' || 'single' }}

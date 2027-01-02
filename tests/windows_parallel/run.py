@@ -74,6 +74,11 @@ def setup(root, account, name, mode, suite):
     for f in [*src.glob("*.py"), src / "config_data.json", src / "tests/opencode_v2_fixture_task.py",
               HERE / "client.py", HERE / "channel.py"]:
         shutil.copyfile(f, tools / f.name)
+    if suite == "single":
+        # Не добавляется в PATH и не участвует в выборе программы OpenCode.
+        bun = Path(os.environ["RUNNER_TEMP"]) / "pair-bun/bun-windows-x64/bun.exe"
+        shutil.copyfile(bun, tools / "bun.exe")
+        shutil.copyfile(HERE / "git_streams.mjs", tools / "git_streams.mjs")
     # Одна копия среды Python с разрешением чтения для всех экземпляров опыта.
     base = Path(sys.base_prefix)
     py = tools / "python"
@@ -231,6 +236,9 @@ def single_result(events, mode):
     pipe_evidence = (tools.get("default_acl") == [1, 0] and tools.get("explicit_acl") == [1, 1]
                      and tools.get("pipe") == tools.get("pipe_dac") == (5 if restricted else 0)
                      and tools.get("pipe_private") == 0)
+    # 0 означает побайтовое совпадение с прямой проверкой Git, 41 — EPERM до запуска.
+    expected = 41 if restricted else 0
+    streams = tools.get("bun_streams") == dict(files=0, stdout=expected, stderr=expected, both=expected)
     diagnosis = (restricted and pipe_evidence and git_error and plain_task
                  and observation.get("repo_saved") == observation.get("repo") == 500
                  and observation.get("repo_deleted") is None
@@ -250,13 +258,13 @@ def single_result(events, mode):
                 and all(e.get("token_dacl") is restricted for e in events if "opencode" in e)
                 and tools.get("own_repo") == 0 and tools.get("own_root") == 1
                 and events[-1].get("functional") is True and events[-1].get("finished") is True)
-    print("MEASURE", json.dumps(dict(single=complete, main_root="plain" if plain else "repo",
+    print("MEASURE", json.dumps(dict(single=complete, bun_reproduced=streams, main_root="plain" if plain else "repo",
                                     plain_task=plain_task, git_session=git_session, git_http=observation.get("repo"),
                                     pipe_evidence=pipe_evidence, git_spawn_error=git_error,
                                     diagnosis=diagnosis, deployment=False, mode=mode)), flush=True)
     if restricted and not git_session:
         print("::warning::Сеанс в Git под ограниченным маркером не принят. Два запуска запрещены.")
-    return complete
+    return complete and streams
 
 
 def main(mode, suite):
