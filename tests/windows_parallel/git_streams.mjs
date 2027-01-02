@@ -15,7 +15,9 @@ function channel(name) {
 let started = false
 function failed(error) {
   if (started || error.code !== "EPERM") process.exit(42)
-  process.exit(error.syscall?.startsWith("spawn") || error.path === git ? 41 : 43)
+  if (!error.syscall?.startsWith("spawn") && error.path !== git) process.exit(43)
+  writeSync(2, "EPERM:spawn")
+  process.exit(41)
 }
 
 let child

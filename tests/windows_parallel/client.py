@@ -203,9 +203,7 @@ def pipe_acl(server):
             c.windll.kernel32.LocalFree(value)
 
 
-def pipe_check(mask, details, explicit=False):
-    """Проверить открытие только собственного временного канала с масками вывода libuv."""
-    name = r"\\.\pipe\PairCheck-" + os.urandom(16).hex()
+def output_server(name, mask, explicit):
     import ctypes as c
     sd = c.c_void_p()
     attributes = None
@@ -217,13 +215,20 @@ def pipe_check(mask, details, explicit=False):
         attributes = (c.c_void_p * 3)(24, sd.value, 0)
     try:
         # FIRST_PIPE_INSTANCE, OVERLAPPED, INBOUND.
-        server = _winapi.CreateNamedPipe(name, 0x40080001 | mask, 0, 1, 65536, 65536, 0,
+        return _winapi.CreateNamedPipe(name, 0x40080001 | mask, 0, 1, 65536, 65536, 0,
                                          c.addressof(attributes) if explicit else 0)
-    except OSError as exc:
-        return -exc.winerror
     finally:
         if sd:
             c.windll.kernel32.LocalFree(sd)
+
+
+def pipe_check(mask, details, explicit=False):
+    """Проверить открытие только собственного временного канала с масками вывода libuv."""
+    name = r"\\.\pipe\PairCheck-" + os.urandom(16).hex()
+    try:
+        server = output_server(name, mask, explicit)
+    except OSError as exc:
+        return -exc.winerror
     try:
         if mask:
             details["explicit_acl" if explicit else "default_acl"] = pipe_acl(server)
@@ -240,19 +245,53 @@ def pipe_check(mask, details, explicit=False):
 def git_streams(git, cwd, reference):
     """Тот же Git, тот же корень. Меняется только способ вывода дочернего процесса."""
     tools = ROOT / "tools"
+
+    def launch(mode, stdout, stderr):
+        return subprocess.run([tools / "bun.exe", "--no-env-file", tools / "git_streams.mjs", git, mode],
+                              cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
+                              timeout=5, env={**os.environ, "DO_NOT_TRACK": "1"}).returncode
+
+    def stream(stack):
+        import msvcrt
+        name = r"\\.\pipe\PairStream-" + os.urandom(16).hex()
+        server = output_server(name, 0x40000, True)
+        stack.callback(_winapi.CloseHandle, server)
+        require(pipe_acl(server) == [1, 1], 57)
+        # Дочернему процессу нужен только вывод. Не передаём управление DACL.
+        writer = _winapi.CreateFile(name, 0x40000080, 0, 0, 3, 0, 0)
+        try:
+            fd = msvcrt.open_osfhandle(writer, os.O_WRONLY | os.O_BINARY)
+        except Exception:
+            _winapi.CloseHandle(writer)
+            raise
+        stack.callback(os.close, fd)
+        return server, fd
+
     results = {}
     for mode in ("files", "stdout", "stderr", "both"):
         out, err = DATA / (mode + ".out"), DATA / (mode + ".err")
         with out.open("xb") as stdout, err.open("xb") as stderr:
-            run = subprocess.run([tools / "bun.exe", "--no-env-file", tools / "git_streams.mjs", git, mode],
-                                 cwd=cwd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr,
-                                 timeout=5, env={**os.environ, "DO_NOT_TRACK": "1"})
-        code = run.returncode
+            code = launch(mode, stdout, stderr)
         if code in (0, 41):
             wanted = reference if code == 0 else b""
-            if err.stat().st_size or out.stat().st_size != len(wanted) or out.read_bytes() != wanted:
+            error = b"" if code == 0 else b"EPERM:spawn"
+            if (err.stat().st_size != len(error) or err.read_bytes() != error
+                    or out.stat().st_size != len(wanted) or out.read_bytes() != wanted):
                 code = -1
         results[mode] = code
+
+    # Тот же режим наследования в Bun, но теперь оба дескриптора ведут в каналы.
+    # Родитель держит писателей открытыми до сверки, не полагается на EOF.
+    from contextlib import ExitStack
+    with ExitStack() as stack:
+        out, stdout = stream(stack)
+        err, stderr = stream(stack)
+        code = launch("files", stdout, stderr)
+        if code == 0:
+            data, available, _ = _winapi.PeekNamedPipe(out, len(reference))
+            if data != reference or available != len(reference) or _winapi.PeekNamedPipe(err)[0]:
+                code = -1
+        results["private"] = code
     return results
 
 

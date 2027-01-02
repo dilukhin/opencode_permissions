@@ -238,7 +238,7 @@ def single_result(events, mode):
                      and tools.get("pipe_private") == 0)
     # 0 означает побайтовое совпадение с прямой проверкой Git, 41 — EPERM до запуска.
     expected = 41 if restricted else 0
-    streams = tools.get("bun_streams") == dict(files=0, stdout=expected, stderr=expected, both=expected)
+    streams = tools.get("bun_streams") == dict(files=0, stdout=expected, stderr=expected, both=expected, private=0)
     diagnosis = (restricted and pipe_evidence and git_error and plain_task
                  and observation.get("repo_saved") == observation.get("repo") == 500
                  and observation.get("repo_deleted") is None
