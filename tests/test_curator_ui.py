@@ -1,0 +1,189 @@
+"""Artificial two-client and cross-project tests. The native hook has a separate CI probe."""
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from itertools import permutations
+from pathlib import Path
+import sys
+from threading import Barrier
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from curator_ui.routing import Connection, Node, Request
+finally:
+    sys.path.pop(0)
+
+
+REQUEST = Request("node", 1, "project", "session", "permission", "id", "task", 1,
+                  "message/part", "read", "sample.txt", "policy")
+LINK = Connection("node", 1, "project", True, True)
+
+
+def parallel(*work):
+    start = Barrier(len(work), timeout=10)
+
+    def invoke(fn):
+        start.wait()
+        return fn()
+
+    with ThreadPoolExecutor(len(work)) as pool:
+        return list(pool.map(invoke, work))
+
+
+class ClientTest(unittest.TestCase):
+    def setUp(self):
+        self.node = Node()
+        self.now = 1
+
+    def attach(self, key=REQUEST, link=LINK, delegated=True, **options):
+        return self.node.open(key, link, lambda: self.now, 10, delegated=delegated, **options)
+
+    def active(self):
+        item = self.attach()
+        self.assertTrue(item.act(item.card(), "service", "accept"))
+        return item
+
+    def test_auto_attach_on_first_request_only(self):
+        clients = parallel(self.attach, self.attach, self.attach)
+        self.assertEqual(self.node.starts, 1)
+        self.assertEqual(len(set(clients)), 1)
+        item = clients[0]
+        self.assertEqual(item.card().state, "queued")
+        self.assertFalse(item.card().attention)
+        self.assertFalse(item.act(item.card(), "curator", "once"))
+        self.assertTrue(item.act(item.card(), "service", "accept"))
+        self.assertEqual(self.attach().card().state, "review")
+        self.assertTrue(item.act(item.card(), "service", "assign"))
+        self.assertEqual(item.card().state, "specialist")
+        self.assertFalse(item.act(item.card(), "specialist", "once"))
+        self.assertFalse(item.act(item.card(), "curator", "always"))
+        self.assertTrue(item.act(item.card(), "curator", "once"))
+        self.assertEqual(self.attach().card().state, "sent")
+
+    def test_unavailable_or_nonexclusive_is_not_delegated(self):
+        for i, options in enumerate((dict(available=False), dict(link=replace(LINK, exclusive=False)),
+                                     dict(mandatory=True), dict(delegated=False))):
+            item = self.attach(replace(REQUEST, session=str(i)), **options)
+            self.assertTrue(item.card().attention)
+            self.assertFalse(item.act(item.card(), "curator", "once"))
+            self.assertFalse(item.act(item.card(), "owner", "always"))
+            self.assertTrue(item.act(item.card(), "owner", "reject"))
+
+    def test_invalid_facts_and_denial_do_not_make_buttons(self):
+        for link in (replace(LINK, verified=False), replace(LINK, generation=2),
+                     replace(LINK, project="other"), replace(LINK, server="remote")):
+            self.assertIsNone(self.attach(link=link))
+        for key in (replace(REQUEST, source=""), replace(REQUEST, attempt=0),
+                    replace(REQUEST, policy=" "), replace(REQUEST, kind="other")):
+            self.assertIsNone(self.attach(key))
+        for effect in ("allow", "deny", "unknown"):
+            self.assertIsNone(self.attach(effect=effect))
+
+    def test_takeover_and_stale_clients(self):
+        item = self.active()
+        old = item.card()
+        self.assertNotIn("once", old.controls)
+        self.assertFalse(item.act(replace(old, controls=("once",)), "owner", "once"))
+        self.assertTrue(item.act(old, "owner", "takeover"))
+        self.assertFalse(item.act(old, "curator", "once"))
+        self.assertFalse(item.act(old, "owner", "once"))
+        current = item.card()
+        self.assertGreater(current.revision, old.revision)
+        self.assertEqual(current.controls, ("once", "reject"))
+        self.assertTrue(current.attention)
+        self.assertFalse(item.act(current, "owner", "first"))
+        self.assertTrue(item.act(current, "owner", "once"))
+        self.assertFalse(item.act(current, "owner", "once"))
+        self.assertFalse(item.card().attention)
+
+    def test_only_one_winner_with_competing_clients(self):
+        item = self.active()
+        card = item.card()
+        winners = parallel(lambda: item.act(card, "owner", "takeover"),
+                           lambda: item.act(card, "owner", "takeover"),
+                           lambda: item.act(card, "curator", "once"))
+        self.assertEqual(sum(winners), 1)
+        if item.answer is None:
+            current = item.card()
+            self.assertEqual(sum(parallel(lambda: item.act(current, "owner", "once"),
+                                          lambda: item.act(current, "owner", "reject"))), 1)
+        self.assertEqual(item.card().state, "sent")
+
+    def test_all_orders_of_curator_phone_and_terminal(self):
+        for order in permutations(("curator", "phone", "terminal")):
+            self.node = Node()
+            item = self.active()
+            before = item.card()
+            wins = []
+            for client in order:
+                if client == "curator":
+                    wins.append(item.act(before, client, "once"))
+                elif item.act(before, "owner", "takeover"):
+                    wins.append(item.act(item.card(), "owner", "reject"))
+            self.assertEqual(sum(wins), 1)
+            self.assertEqual(item.answer, ("curator", "once") if order[0] == "curator" else ("owner", "reject"))
+
+    def test_expiry_at_submit_without_redraw(self):
+        item = self.active()
+        card = item.card()
+        self.now = 10
+        self.assertFalse(item.act(card, "curator", "once"))
+        self.assertTrue(item.card().attention)
+        self.assertIsNone(item.answer)
+
+    def test_revocation_and_change_of_bound_action(self):
+        for attr in ("operation", "attempt", "action", "target", "source", "policy"):
+            self.node = Node()
+            item = self.active()
+            card = item.card()
+            other = replace(REQUEST, **{attr: 2 if attr == "attempt" else "other"})
+            self.assertFalse(item.act(replace(card, request=other), "curator", "once"))
+            self.assertIsNone(self.attach(other))
+            self.assertFalse(item.act(card, "curator", "once"))
+            self.assertEqual(self.attach().card().state, "revoked")
+
+    def test_no_decision_replay_after_gap(self):
+        item = self.active()
+        self.assertTrue(item.act(item.card(), "curator", "once"))
+        self.assertEqual(item.card().controls, ("inspect",))
+        self.assertFalse(item.act(item.card(), "owner", "takeover"))
+        self.assertTrue(item.act(item.card(), "service", "lost"))
+        self.assertEqual(self.attach().card().state, "unknown")
+        for actor in ("curator", "owner"):
+            self.assertFalse(item.act(item.card(), actor, "once"))
+        self.assertTrue(item.act(item.card(), "service", "confirmed"))
+        self.assertEqual(item.card().state, "verified")
+        self.assertEqual(item.answer, ("curator", "once"))
+
+    def test_lost_before_send_and_stop(self):
+        item = self.active()
+        old = item.card()
+        self.assertIs(self.attach(available=False), item)
+        self.assertFalse(item.act(old, "curator", "once"))
+        self.assertTrue(item.card().attention)
+        other = self.attach(replace(REQUEST, session="other"))
+        self.assertTrue(other.act(other.card(), "owner", "stop"))
+        self.assertFalse(other.act(other.card(), "service", "accept"))
+        self.assertEqual(other.card().state, "revoked")
+
+    def test_permission_and_form_separate(self):
+        item = self.active()
+        form = self.attach(replace(REQUEST, kind="form"))
+        self.assertTrue(form.card().attention)
+        self.assertNotIn("once", form.card().controls)
+        self.assertFalse(form.act(item.card(), "owner", "first"))
+        self.assertFalse(form.act(form.card(), "owner", "once"))
+        self.assertTrue(form.act(form.card(), "owner", "second"))
+        self.assertIsNone(item.answer)
+
+    def test_scope_and_server_generation(self):
+        item = self.active()
+        card = item.card()
+        for attr in ("project", "server", "generation"):
+            values = {attr: 2 if attr == "generation" else "other"}
+            other = self.attach(replace(REQUEST, **values), replace(LINK, **values))
+            self.assertTrue(other.act(other.card(), "service", "accept"))
+            self.assertFalse(other.act(card, "curator", "once"))
+            self.assertFalse(other.revoke(REQUEST))
+        self.assertTrue(item.revoke(REQUEST))
+        self.assertFalse(item.act(card, "curator", "once"))

@@ -1,0 +1,187 @@
+"""One in-memory arbiter for synthetic clients. It has no OpenCode transport."""
+from dataclasses import dataclass, fields
+from threading import Lock
+
+
+@dataclass(frozen=True)
+class Request:
+    server: str
+    generation: int
+    project: str
+    session: str
+    kind: str
+    request: str
+    operation: str
+    attempt: int
+    source: str
+    action: str
+    target: str
+    policy: str
+
+    def valid(self):
+        return (self.kind in ("permission", "form")
+                and all(type(getattr(self, f.name)) is str and getattr(self, f.name).strip()
+                        for f in fields(self) if f.name not in ("attempt", "generation"))
+                and all(type(n) is int and n > 0 for n in (self.generation, self.attempt)))
+
+
+@dataclass(frozen=True)
+class Card:
+    request: Request
+    revision: int
+    state: str
+    label: str
+    controls: tuple
+    attention: bool = False
+
+
+@dataclass(frozen=True)
+class Connection:
+    # Only the fixture sets these facts, never a command or model output.
+    server: str
+    generation: int
+    project: str
+    verified: bool
+    exclusive: bool
+
+
+class Node:
+    """Simulate first use and attaching to the same process, without launching one."""
+    def __init__(self):
+        self.lock = Lock()
+        self.started = False
+        self.starts = 0
+        self.entries = {}
+
+    def open(self, request, connection, clock, deadline, *, delegated=False,
+             mandatory=False, effect="ask", available=True):
+        """The harness calls this once per incoming request or attachment."""
+        if not request.valid():
+            return None
+        identity = (request.server, request.generation, request.project,
+                    request.session, request.kind, request.request)
+        with self.lock:
+            status = self._attach(request, connection, available)
+            if status == "blocked":
+                return None
+            previous = self.entries.get(identity)
+            if previous is not None:
+                if previous.request != request or effect != "ask":
+                    previous.revoke(previous.request)
+                    return None
+                if status != "attached" or mandatory is not False or delegated is not True:
+                    previous.disconnect()
+                return previous
+            if effect != "ask":
+                return None
+            assigned = (status == "attached" and delegated is True
+                        and mandatory is False and request.kind == "permission")
+            item = _Stop(request, clock, deadline, "queued" if assigned else "owner")
+            self.entries[identity] = item
+            return item
+
+    def _attach(self, request, connection, available):
+        if not (connection.verified is True and type(connection.generation) is int and
+                (request.server, request.generation, request.project) ==
+                (connection.server, connection.generation, connection.project)):
+            return "blocked"
+        if available is not True or connection.exclusive is not True:
+            return "owner"
+        if not self.started:
+            self.starts += 1
+            self.started = True
+        return "attached"
+
+
+CONTROLS = ("details", "takeover", "stop")
+STATUS = {
+    "queued": ("В очереди Куратора", CONTROLS),
+    "review": ("Куратор проверяет. Отвечать не нужно", CONTROLS),
+    "specialist": ("Диагностика передана специалисту", CONTROLS),
+    "sent": ("Ответ отправлен. Проверяем результат", ("inspect",)),
+    "unknown": ("Связь потеряна. Результат неизвестен", ("inspect",)),
+    "revoked": ("Запрос отозван", ()),
+    "verified": ("Результат проверен", ()),
+}
+ANSWERS = {
+    "permission": ("Требуется ваше разрешение на одну операцию", ("once", "reject")),
+    "form": ("Нужно ваше решение", ("first", "second", "cancel")),
+}
+
+
+class _Stop:
+    """One original request, shared by every client. Never create a copy on reconnect."""
+    def __init__(self, request, clock, deadline, state):
+        self.lock = Lock()
+        self.request = request
+        self.clock = clock
+        self.deadline = deadline
+        self.revision = 1
+        self.answer = None
+        self.state = state
+
+    def disconnect(self):
+        with self.lock:
+            if self.state in ("queued", "review", "specialist"):
+                self._move("owner")
+            elif self.state == "sent":
+                self._move("unknown")
+
+    def _move(self, state):
+        self.state = state
+        self.revision += 1
+
+    def _refresh(self):
+        if self.state in ("queued", "review", "specialist") and self.clock() >= self.deadline:
+            self._move("owner")
+
+    def card(self):
+        with self.lock:
+            self._refresh()
+            human = self.state == "owner"
+            label, controls = ANSWERS[self.request.kind] if human else STATUS[self.state]
+            return Card(self.request, self.revision, self.state, label, controls, human)
+
+    def act(self, card, actor, action):
+        # The actor comes from the test harness, not from the card. Only the server
+        # model below selects the permitted action set. Client buttons confer nothing.
+        with self.lock:
+            self._refresh()
+            if (not card or self.request != card.request or
+                    self.revision != card.revision or self.state != card.state):
+                return False
+            if actor == "service":
+                if action == "accept" and self.state == "queued":
+                    self._move("review")
+                elif action == "assign" and self.state == "review":
+                    self._move("specialist")
+                elif action == "lost" and self.state in ("queued", "review", "specialist"):
+                    self._move("owner")
+                elif action == "lost" and self.state == "sent":
+                    self._move("unknown")
+                elif action == "confirmed" and self.state in ("sent", "unknown"):
+                    self._move("verified")
+                else:
+                    return False
+                return True
+            if actor == "owner" and self.state in ("queued", "review", "specialist"):
+                if action not in ("takeover", "stop"):
+                    return False
+                self._move("owner" if action == "takeover" else "revoked")
+                return True
+            if not ((actor == "owner" and self.state == "owner") or
+                    (actor == "curator" and self.state in ("review", "specialist"))):
+                return False
+            if self.answer is not None or action not in ANSWERS[self.request.kind][1]:
+                return False
+            self.answer = (actor, action)
+            self._move("sent")
+            return True
+
+    def revoke(self, key):
+        """Trusted invalidation, e.g. restart, changed policy or withdrawn assignment."""
+        with self.lock:
+            if key != self.request or self.state in ("revoked", "verified", "unknown"):
+                return False
+            self._move("unknown" if self.answer is not None else "revoked")
+            return True
