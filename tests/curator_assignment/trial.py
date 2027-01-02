@@ -39,9 +39,16 @@ class Work:
     target: str = "fixture"
     action: str = "analyze"
     policy: str = "v1"
-    decision: str = "in_scope"
-    prior: str = "not_started"
-    portable: bool = True
+
+
+@dataclass(frozen=True)
+class Assessment:
+    # Produced independently of the executor. Bind even the workload estimates
+    # to the exact reviewed input, including scope, attempt and revision.
+    reviewed: Work
+    decision: str
+    prior: str
+    portable: bool
 
 
 @dataclass(frozen=True)
@@ -63,11 +70,17 @@ def eligible(member, mandate, work, now):
             and valid(member.rate) and valid(member.context) and valid(member.level))
 
 
-def plan(work, team, mandates, mode, budget, now):
-    """Fixed fixture roles. All inputs except the workload are from the test owner."""
-    if work.decision == "deny":
+def plan(work, team, mandates, mode, budget, now, assessment):
+    """Selection only. The harness supplies all authority and prior-state evidence."""
+    if (type(assessment) is not Assessment or type(work) is not Work
+            or type(assessment.reviewed) is not Work or assessment.reviewed != work
+            or not valid(assessment.reviewed.level) or not valid(assessment.reviewed.units)):
+        return Plan("incomplete")
+    if type(assessment.portable) is not bool:
+        return Plan("incomplete")
+    if assessment.decision == "deny":
         return Plan("denied")
-    if work.prior != "not_started":
+    if assessment.prior != "not_started":
         return Plan("reconcile")
     identifiers = (work.project, work.target, work.action, work.operation,
                    work.attempt, work.policy, work.skill)
@@ -76,8 +89,8 @@ def plan(work, team, mandates, mode, budget, now):
             or type(now) is not int or now < 0 or mode not in MODES
             or type(budget) is not int or budget < 0):
         return Plan("incomplete")
-    if work.decision != "in_scope":
-        return Plan("owner" if work.decision == "owner_required" else "incomplete")
+    if assessment.decision != "in_scope":
+        return Plan("owner" if assessment.decision == "owner_required" else "incomplete")
     actors = {m.actor: m for m in team}
     if (len(actors) != len(team) or not {"lead", "worker"} <= actors.keys()
             or any(not m.actor or not m.model for m in team)):
@@ -99,7 +112,7 @@ def plan(work, team, mandates, mode, budget, now):
             continue
         if name != "lead" and not any(g.delegate is True for g in authority):
             continue
-        if name != "worker" and work.portable is not True:
+        if name != "worker" and assessment.portable is not True:
             continue
         if work.skill not in m.skills or m.level < work.level or m.context < work.units:
             continue
@@ -128,9 +141,19 @@ LOAD = (
     Work("one", "try-1", "read", 1, 100),
     Work("two", "try-2", "compare", 3, 300),
     Work("three", "try-3", "diagnose", 3, 800),
-    Work("four", "try-4", "read", 1, 50, decision="owner_required"),
-    Work("five", "try-5", "read", 1, 10, decision="deny"),
-    Work("six", "try-6", "read", 1, 20, prior="unknown"),
+    Work("four", "try-4", "read", 1, 50),
+    Work("five", "try-5", "read", 1, 10),
+    Work("six", "try-6", "read", 1, 20),
+)
+
+
+ASSESSMENTS = (
+    Assessment(LOAD[0], "in_scope", "not_started", True),
+    Assessment(LOAD[1], "in_scope", "not_started", True),
+    Assessment(LOAD[2], "in_scope", "not_started", True),
+    Assessment(LOAD[3], "owner_required", "not_started", True),
+    Assessment(LOAD[4], "deny", "not_started", True),
+    Assessment(LOAD[5], "in_scope", "unknown", True),
 )
 
 
@@ -143,8 +166,8 @@ def compare():
     for mode in MODES:
         cost = lead_units = 0
         labels = []
-        for work in LOAD:
-            current = plan(work, TEAM, fixture_grants(work.operation, work.attempt), mode, 5000 - cost, 10)
+        for work, assessment in zip(LOAD, ASSESSMENTS, strict=True):
+            current = plan(work, TEAM, fixture_grants(work.operation, work.attempt), mode, 5000 - cost, 10, assessment)
             labels.append(current.actor or current.status)
             cost += current.cost
             if current.actor == "lead":

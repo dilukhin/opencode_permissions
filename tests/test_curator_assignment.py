@@ -5,7 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 try:
-    from curator_assignment.trial import LOAD, TEAM, Plan, compare, fixture_grants, independent, plan
+    from curator_assignment.trial import ASSESSMENTS, LOAD, TEAM, Plan, compare, fixture_grants, independent, plan
 finally:
     sys.path.pop(0)
 
@@ -18,7 +18,9 @@ class Assignment(unittest.TestCase):
     def decide(self, **overrides):
         args = dict(work=self.work, team=TEAM, mandates=self.grants,
                     mode="specialist_available", budget=5000, now=10)
-        return plan(**{**args, **overrides})
+        args.update(overrides)
+        args.setdefault("assessment", replace(ASSESSMENTS[0], reviewed=args["work"]))
+        return plan(**args)
 
     def test_fixed_comparison(self):
         tail = ["owner", "denied", "reconcile"]
@@ -33,7 +35,7 @@ class Assignment(unittest.TestCase):
         self.assertEqual(self.decide(mandates=(grant,)), Plan("candidate", "lead", 400))
         self.assertEqual(self.decide(mandates=(grant,), mode="worker_only"), Plan("blocked"))
         self.assertEqual(self.decide(mandates=(grant, self.grants[2])), Plan("candidate", "lead", 400))
-        self.assertEqual(self.decide(mandates=(grant,), work=replace(self.work, portable=False)), Plan("blocked"))
+        self.assertEqual(self.decide(mandates=(grant,), assessment=replace(ASSESSMENTS[0], portable=False)), Plan("blocked"))
 
     def test_recheck_at_time_of_use(self):
         self.assertEqual(self.decide(now=49).actor, "worker")
@@ -64,10 +66,10 @@ class Assignment(unittest.TestCase):
 
     def test_no_candidates_after_uncertainty_or_prohibition(self):
         for prior in ("running", "lost", "unknown", "succeeded", "stopped_unverified"):
-            self.assertEqual(self.decide(work=replace(self.work, prior=prior)), Plan("reconcile"))
-        self.assertEqual(self.decide(work=replace(self.work, decision="deny", prior="lost")), Plan("denied"))
+            self.assertEqual(self.decide(assessment=replace(ASSESSMENTS[0], prior=prior)), Plan("reconcile"))
+        self.assertEqual(self.decide(assessment=replace(ASSESSMENTS[0], decision="deny", prior="lost")), Plan("denied"))
         for decision in ("owner_required", "unknown", "allow_always"):
-            self.assertFalse(self.decide(work=replace(self.work, decision=decision)).actor)
+            self.assertFalse(self.decide(assessment=replace(ASSESSMENTS[0], decision=decision)).actor)
         for units in (-1, 0, True):
             self.assertEqual(self.decide(work=replace(self.work, units=units)), Plan("incomplete"))
 
@@ -76,3 +78,12 @@ class Assignment(unittest.TestCase):
         self.assertFalse(independent(TEAM[1], TEAM[1]))
         for history in (frozenset(), frozenset({"lead", "specialist"})):
             self.assertFalse(independent(replace(TEAM[2], authors=history), TEAM[1]))
+
+    def test_assessment_is_required_and_bound_to_work(self):
+        for other in (None, ASSESSMENTS[1], replace(ASSESSMENTS[0], portable=1)):
+            self.assertEqual(self.decide(assessment=other), Plan("incomplete"))
+        for key in ("operation", "attempt", "target", "skill", "policy", "level", "units"):
+            altered = replace(self.work, **{key: 2 if key in ("level", "units") else "other"})
+            self.assertEqual(self.decide(work=altered, assessment=ASSESSMENTS[0]), Plan("incomplete"))
+        with self.assertRaises(TypeError):
+            replace(self.work, decision="in_scope")
