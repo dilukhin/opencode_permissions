@@ -1,7 +1,9 @@
 """Artificial two-client and cross-project tests. The native hook has a separate CI probe."""
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from io import BytesIO
 from itertools import permutations
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -9,11 +11,12 @@ import tempfile
 from threading import Barrier
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from curator_ui.routing import Connection, Node, Request
-    from curator_ui.terminal_fixture import indicators, matches, pane, PROMPT
+    from curator_ui.terminal_fixture import indicators, matches, pane, PROMPT, replay_reject
 finally:
     sys.path.pop(0)
 
@@ -334,3 +337,81 @@ class TerminalTest(unittest.TestCase):
                     with pane("fixture", Path(root) / "project", {}, "local", "session"):
                         self.fail("reused socket")
                 self.assertEqual(runner.call_count, 2)
+
+    def test_two_terminals_must_remain_distinct_and_match_in_one_poll(self):
+        full = PROMPT + "\nPermission required\nRead sample.txt\nAllow once\nReject\nAlways allow"
+        for fault in ("none", "same_pid", "same_tty", "replaced", "alternating"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
+                created = []
+                stopped = []
+                reads = []
+
+                def simulate(command, **options):
+                    socket = Path(root) / "ui.sock"
+                    self.assertEqual(command[:3], ["tmux", "-S", str(socket)])
+                    if "new-session" in command:
+                        socket.touch()
+                        created.append(command[command.index("-s")+1])
+                        self.assertEqual(command[-5:], ["fixture", "--server", "local", "--session", "same"])
+                    elif "kill-server" in command:
+                        stopped.append(True)
+                    else:
+                        target = command[command.index("-t")+1]
+                        second = target == "second:0.0"
+                        if "display-message" in command:
+                            pid = 1 if not second or fault == "same_pid" else 2
+                            if reads and fault == "replaced":
+                                pid += 10
+                            tty = 1 if not second or fault == "same_tty" else 2
+                            result = f"{pid} /dev/pts/{tty}"
+                        else:
+                            self.assertIn("capture-pane", command)
+                            reads.append(target)
+                            partial = fault == "alternating" and (len(reads) in (1, 4))
+                            result = PROMPT if partial else full
+                        return subprocess.CompletedProcess(command, 0, stdout=result.encode())
+                    return subprocess.CompletedProcess(command, 0, stdout=b"")
+
+                def sample():
+                    with pane("fixture", Path(root) / "project", {}, "local", "same") as observe:
+                        observe("pending", panel=True)
+
+                with patch("curator_ui.terminal_fixture.subprocess.run", side_effect=simulate), \
+                        patch("curator_ui.terminal_fixture.time.monotonic", side_effect=[0, 1, 2, 25]), \
+                        patch("curator_ui.terminal_fixture.time.sleep"), patch("builtins.print"):
+                    if fault == "none":
+                        sample()
+                        self.assertEqual(reads, ["first:0.0", "second:0.0"])
+                    else:
+                        with self.assertRaisesRegex(AssertionError, "terminal|screen"):
+                            sample()
+                    self.assertEqual(created, ["first", "second"])
+                    self.assertEqual(stopped, [True])
+
+    def test_old_reply_requires_404_and_unchanged_pending_set(self):
+        pending = [{"id": "second", "action": "read"}]
+        for fault in ("none", "current", "disappeared", "rebound", "wrong_status", "other_error", "other_id", "success"):
+            calls = []
+
+            def api(path, body=None):
+                if body is None:
+                    self.assertEqual(path, "/fixture")
+                    if calls and fault == "disappeared":
+                        return {"data": []}
+                    if calls and fault == "rebound":
+                        return {"data": [{"id": "second", "action": "other"}]}
+                    return {"data": pending}
+                calls.append((path, body))
+                if fault != "success":
+                    error = {"_tag": "OtherError" if fault == "other_error" else "PermissionNotFoundError",
+                             "requestID": "second" if fault == "other_id" else "first"}
+                    raise HTTPError(path, 500 if fault == "wrong_status" else 404, "fixture", None,
+                                    BytesIO(json.dumps(error).encode()))
+
+            with self.subTest(fault=fault), patch("builtins.print"):
+                if fault == "none":
+                    replay_reject(api, "/fixture", "first", pending)
+                else:
+                    with self.assertRaises(AssertionError):
+                        replay_reject(api, "/fixture", "second" if fault == "current" else "first", pending)
+                self.assertEqual(calls, [] if fault == "current" else [("/fixture/first/reply", {"decision": "reject"})])
