@@ -120,6 +120,8 @@ def setup(root, account, name, mode):
             (data / item).mkdir(parents=True)
         if mode.removesuffix("_git") in ("control_server", "restricted_server"):
             (data / "server-temp").mkdir()
+            (data / "plain").mkdir()
+            run(shutil.which("git.exe"), "init", "-q", "--initial-branch=fixture", str(data / "repo"))
         if mode == "container":
             base_dir = data / "LOCALAPPDATA/Packages" / packages[k]
             for part in ("AC/Temp", "TempState", "LocalState", "LocalCache", "LocalCache/Local/Temp"):
@@ -159,6 +161,14 @@ def evaluate(events, mode):
     for key, row in rows.items():
         if git_on_path:
             match &= row.get("tools", {}).get("git_found") == 1
+        if mode in ("control_server", "restricted_server"):
+            observation = row.get("session_probe", {})
+            complete &= set(observation) == {"saved", "plain", "repo", "plain_deleted", "repo_deleted",
+                                             "plain_saved", "repo_saved", "work"}
+            complete &= observation.get("work") in ("verified", "incomplete", "http_500", "not_started")
+            if mode == "control_server":
+                complete &= observation.get("work") == "verified"
+                complete &= all(code == 200 for key, code in observation.items() if key != "work")
         native = row.get("native", {})
         complete &= set(native) == {"read", "handles", "stop", "dacl"}
         own = key in ("one", "again")
