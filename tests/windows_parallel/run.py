@@ -334,6 +334,9 @@ def main(mode, suite):
             events = []
             end = time.monotonic() + 430
             while time.monotonic() < end:
+                if scoped and (root / "control/station-error").exists():
+                    code = (root / "control/station-error").read_text(encoding="ascii")
+                    raise OSError(int(code), "Не удалось создать собственную станцию")
                 if log.exists():
                     raw = log.read_bytes()
                     if len(raw) > 65536:

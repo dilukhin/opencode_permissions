@@ -92,8 +92,8 @@ def verify_repository(api, root):
     from urllib.parse import urlencode
     suffix = "?" + urlencode({"location[directory]": str(root)})
     location = api("/api/location" + suffix, timeout=6)
-    require(root.samefile(location["directory"]) and root.samefile(location["project"]["directory"]), 57)
-    require(location["project"]["id"] != "global", 58)
+    require(root.samefile(location["directory"]) and root.samefile(location["project"]["directory"]), 60)
+    require(location["project"]["id"] != "global" and root.samefile(location["project"]["canonical"]), 58)
     require(api("/api/vcs" + suffix, timeout=6)["data"]["provider"] == "git", 59)
 
 
@@ -273,7 +273,7 @@ def git_streams(git, cwd, reference):
         name = r"\\.\pipe\PairStream-" + os.urandom(16).hex()
         server = output_server(name, 0x40000, True)
         stack.callback(_winapi.CloseHandle, server)
-        require(pipe_acl(server) == [1, 1], 57)
+        require(pipe_acl(server) == ([0, 1] if os.getenv("PAIR_SCOPED") else [1, 1]), 57)
         # Дочернему процессу нужен только вывод. Не передаём управление DACL.
         writer = _winapi.CreateFile(name, 0x40000080, 0, 0, 3, 0, 0)
         try:
@@ -358,6 +358,7 @@ def client():
         except OSError as exc:
             details[label] = -exc.winerror
     if os.getenv("PAIR_SINGLE") == "1":
+        (DATA / "tools").write_text(json.dumps(details))
         details["pipe"] = pipe_check(0, details)
         details["pipe_dac"] = pipe_check(0x40000, details)
         details["pipe_private"] = pipe_check(0x40000, details, True)
@@ -610,6 +611,9 @@ if __name__ == "__main__":
         client()
     except Exception as exc:
         import traceback
+        if isinstance(exc, ImportError):
+            terms = ("_ctypes", "DLL", "initialization", "denied", "not be found")
+            (DATA / "server_terms").write_text(json.dumps([[word.replace(" ", "_") for word in terms if word in str(exc)]]))
         frame = traceback.extract_tb(exc.__traceback__)[-1]
         print("CLIENT_", type(exc).__name__, frame.lineno, getattr(exc, "winerror", 0), flush=True)
         (DATA / "error").write_text(json.dumps({"line": frame.lineno, "module": Path(frame.filename).name, "error": type(exc).__name__,

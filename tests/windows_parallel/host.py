@@ -312,9 +312,22 @@ def desktop(stack, key):
     create_desk = api(user, "CreateDesktopW", handle, W.LPCWSTR, ptr, ptr, dword, dword, ptr)
     current = api(user, "GetProcessWindowStation", handle)
     info = api(user, "GetUserObjectInformationW", W.BOOL, handle, C.c_int, ptr, dword, ptr)
+    if SCOPED:
+        # Открываем уже подготовленную одноразовую станцию с собственным списком доступа.
+        open_station = api(user, "OpenWindowStationW", handle, W.LPCWSTR, W.BOOL, dword)
+        switch = api(user, "SetProcessWindowStation", W.BOOL, handle)
+        station = open_station(os.environ["PAIR_TEST"], False, 0xa0000008)
+        checked(station)
+        stack.callback(api(user, "CloseWindowStation", W.BOOL, handle), station)
+        previous = current()
+        checked(switch(station))
+        stack.callback(switch, previous)
     name = C.create_unicode_buffer(256)
     checked(info(current(), 2, name, C.sizeof(name), C.byref(dword())))
-    if not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
+    if SCOPED:
+        if name.value != os.environ["PAIR_TEST"]:
+            raise RuntimeError("station")
+    elif not re.fullmatch(r"Service-0x[0-9a-f]+-[0-9a-f]+[$]", name.value, re.I):
         raise RuntimeError("station")
     # Станция LocalService общая. Её список доступа не меняем.
     if not SCOPED:

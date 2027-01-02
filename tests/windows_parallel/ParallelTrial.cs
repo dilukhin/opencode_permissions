@@ -61,6 +61,44 @@ sealed class ParallelTrial : ServiceBase
     }
 
 
+#if SCOPED
+    // Одноразовая станция, принадлежащая только службе опыта. Любое совпадение имени — отказ.
+    [StructLayout(LayoutKind.Sequential)]
+    struct Attributes
+    {
+        public int Size;
+        public IntPtr Descriptor;
+        public int Inherit;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(
+        string text, int revision, out IntPtr descriptor, IntPtr size);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr pointer);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern IntPtr CreateWindowStation(string name, uint flags, uint access, ref Attributes attributes);
+    [DllImport("user32.dll")]
+    static extern bool CloseWindowStation(IntPtr station);
+
+    IntPtr station;
+
+    void PrepareStation(SecurityIdentifier sid)
+    {
+        var attrs = new Attributes { Size = Marshal.SizeOf(typeof(Attributes)) };
+        var sddl = "D:P(A;;GA;;;SY)(A;;0xa0000008;;;" + sid.Value + ")S:(ML;;NW;;;ME)";
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptor(sddl, 1, out attrs.Descriptor, IntPtr.Zero))
+            throw new InvalidOperationException();
+        try
+        {
+            station = CreateWindowStation(Name, 1, 0xa0000008, ref attrs);
+            if (station == IntPtr.Zero)
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        }
+        finally { LocalFree(attrs.Descriptor); }
+    }
+#endif
+
     Process probe;
     protected override void OnStart(string[] args)
     {
@@ -73,6 +111,14 @@ sealed class ParallelTrial : ServiceBase
         if (identity.User != sid)
 #endif
             throw new InvalidOperationException();
+#if SCOPED
+        try { PrepareStation(sid); }
+        catch (System.ComponentModel.Win32Exception error)
+        {
+            File.WriteAllText(Path.Combine(Root, "control", "station-error"), error.NativeErrorCode.ToString());
+            throw;
+        }
+#endif
         LowerIntegrity();
         var start = new ProcessStartInfo(File.ReadAllText(Path.Combine(Root, "python.txt")),
             "-I -B -S host.py") {
@@ -92,5 +138,8 @@ sealed class ParallelTrial : ServiceBase
     protected override void OnStop()
     {
         if (probe != null && !probe.WaitForExit(3000)) probe.Kill();
+#if SCOPED
+        if (station != IntPtr.Zero) CloseWindowStation(station);
+#endif
     }
 }
