@@ -1,6 +1,13 @@
-name: OP95 Windows permission UI probe
+name: OP95 permission UI probe
 on:
   pull_request:
+    paths:
+      - '.github/workflows/curator_ui.yml'
+      - 'tests/curator_ui/**'
+      - 'tests/test_curator_ui.py'
+      - 'docs/curator_ui_ru.md'
+  push:
+    branches: [main]
     paths:
       - '.github/workflows/curator_ui.yml'
       - 'tests/curator_ui/**'
@@ -10,16 +17,24 @@ permissions:
   contents: read
 jobs:
   trial:
-    runs-on: windows-2022
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
         include:
-          - version: '2.4.6'
+          - os: windows-2022
+            version: '2.4.6'
             digest: a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad
-          - version: '2.7.0'
+          - os: windows-2022
+            version: '2.7.0'
             digest: f4c6984bf4c2a1992ddaba521ffb6d2010928257b625a73c503f7f793c0dd7fa
+          - os: ubuntu-24.04
+            version: '2.4.6'
+            digest: fea03236fe825c9fcdebe879dc227d88031580656769fb38742ccdd7cce90fa9
+          - os: ubuntu-24.04
+            version: '2.7.0'
+            digest: da3079ad0a80fa2c4c751ac5a14e1d6f7877f2529cbc417a039fe563e7171c60
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,7 +51,7 @@ jobs:
       - run: python -I -B -m unittest discover -s tests -p test_curator_ui.py
       - name: Check archive and probe evaluation order
         env:
-          HEAD_REV: ${{ github.event.pull_request.head.sha }}
+          HEAD_REV: ${{ github.event.pull_request.head.sha || github.sha }}
           VERSION: ${{ matrix.version }}
           DIGEST: ${{ matrix.digest }}
         shell: bash
@@ -45,8 +60,18 @@ jobs:
           echo "head=$HEAD_REV checkout=$GITHUB_SHA version=$VERSION sha256=$DIGEST"
           work="$(mktemp -d)"
           cd "$work"
-          curl -fsSL --retry 2 -o release.zip "https://github.com/anomalyco/opencode/releases/download/v$VERSION/opencode-windows-x64.zip"
-          echo "$DIGEST  release.zip" | sha256sum --check
-          python -m zipfile -e release.zip .
-          sha256sum opencode.exe
-          python -I -B "$GITHUB_WORKSPACE/tests/curator_ui/probe.py" "$VERSION" ./opencode.exe
+          base="https://github.com/anomalyco/opencode/releases/download/v$VERSION"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            tmux -V
+            curl -fsSL --retry 2 -o release.tar.gz "$base/opencode-linux-x64.tar.gz"
+            echo "$DIGEST  release.tar.gz" | sha256sum --check
+            tar -xzf release.tar.gz
+            sha256sum opencode
+            python -I -B "$GITHUB_WORKSPACE/tests/curator_ui/probe.py" "$VERSION" ./opencode --terminal
+          else
+            curl -fsSL --retry 2 -o release.zip "$base/opencode-windows-x64.zip"
+            echo "$DIGEST  release.zip" | sha256sum --check
+            python -m zipfile -e release.zip .
+            sha256sum opencode.exe
+            python -I -B "$GITHUB_WORKSPACE/tests/curator_ui/probe.py" "$VERSION" ./opencode.exe
+          fi
