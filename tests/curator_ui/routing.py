@@ -18,11 +18,15 @@ class Request:
     target: str
     policy: str
 
+    def identifiable(self):
+        return (type(self.generation) is int and self.generation > 0
+                and self.kind in ("permission", "form")
+                and all(type(value) is str and value.strip()
+                        for value in (self.server, self.project, self.session, self.request)))
+
     def valid(self):
-        return (self.kind in ("permission", "form")
-                and all(type(getattr(self, f.name)) is str and getattr(self, f.name).strip()
-                        for f in fields(self) if f.name != "generation")
-                and type(self.generation) is int and self.generation > 0)
+        return self.identifiable() and all(type(getattr(self, f.name)) is str and getattr(self, f.name).strip()
+                                            for f in fields(self) if f.name != "generation")
 
 
 @dataclass(frozen=True)
@@ -57,7 +61,7 @@ class Node:
     def open(self, request, connection, clock, deadline, *, delegated=False,
              mandatory=False, effect="ask", available=True):
         """The harness calls this once per incoming request or attachment."""
-        if not request.valid():
+        if not request.identifiable():
             return None
         identity = (request.server, request.generation, request.project,
                     request.session, request.kind, request.request)
@@ -75,7 +79,7 @@ class Node:
                         old.revoke(old.request)
                 self.generations[request.server] = request.generation
             previous = self.entries.get(identity)
-            if effect != "ask" or (previous and previous.request != request):
+            if not request.valid() or effect != "ask" or (previous and previous.request != request):
                 if previous:
                     previous.revoke(previous.request)
                 return None

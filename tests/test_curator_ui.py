@@ -214,3 +214,15 @@ class ClientTest(unittest.TestCase):
         self.assertTrue(pending.revoke(pending.request))
         self.assertEqual(pending.card().state, "unknown")
         self.assertFalse(pending.act(pending.card(), "owner", "once"))
+
+    def test_loss_of_binding_from_verified_source_invalidates_old_card(self):
+        for attr, missing in (("source", ""), ("target", ""), ("attempt", 0), ("policy", None)):
+            self.node = Node()
+            item = self.active()
+            before = item.card()
+            unbound = replace(REQUEST, **{attr: missing})
+            self.assertIsNone(self.attach(unbound, replace(LINK, verified=False)))
+            self.assertEqual(item.card(), before)
+            self.assertIsNone(self.attach(unbound))
+            self.assertFalse(item.act(before, "curator", "once"))
+            self.assertEqual(self.attach().card().state, "revoked")
