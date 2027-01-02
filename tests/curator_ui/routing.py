@@ -106,6 +106,8 @@ STATUS = {
     "unknown": ("Связь потеряна. Результат неизвестен", ("inspect",)),
     "revoked": ("Запрос отозван", ()),
     "verified": ("Результат проверен", ()),
+    "refused": ("Отказ подтверждён", ()),
+    "cancelled": ("Отмена формы подтверждена", ()),
 }
 ANSWERS = {
     "permission": ("Требуется ваше разрешение на одну операцию", ("once", "reject")),
@@ -167,8 +169,15 @@ class _Stop:
                     self._move("owner")
                 elif action == "lost" and self.state == "sent":
                     self._move("unknown")
-                elif action == "confirmed" and self.state in ("sent", "unknown"):
-                    self._move("verified")
+                elif self.state in ("sent", "unknown"):
+                    # Evidence concerns this attempt's outcome, not delivery of the reply.
+                    expected, result = {
+                        "reject": ("refusal_confirmed", "refused"),
+                        "cancel": ("cancellation_confirmed", "cancelled"),
+                    }.get(self.answer[1], ("confirmed", "verified"))
+                    if action != expected:
+                        return False
+                    self._move(result)
                 else:
                     return False
                 return True
@@ -189,7 +198,7 @@ class _Stop:
     def revoke(self, key):
         """Trusted invalidation, e.g. restart, changed policy or withdrawn assignment."""
         with self.lock:
-            if key != self.request or self.state in ("revoked", "verified", "unknown"):
+            if key != self.request or self.state in ("revoked", "verified", "refused", "cancelled", "unknown"):
                 return False
             self._move("unknown" if self.answer is not None else "revoked")
             return True

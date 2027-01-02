@@ -3,13 +3,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import permutations
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 from threading import Barrier
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from curator_ui.routing import Connection, Node, Request
+    from curator_ui.terminal_fixture import indicators, matches, pane, PROMPT
 finally:
     sys.path.pop(0)
 
@@ -155,6 +159,54 @@ class ClientTest(unittest.TestCase):
         self.assertEqual(item.card().state, "verified")
         self.assertEqual(item.answer, ("curator", "once"))
 
+    def test_owner_refusal_needs_matched_result_even_after_disconnect(self):
+        item = self.active()
+        self.assertTrue(item.act(item.card(), "owner", "takeover"))
+        self.assertTrue(item.act(item.card(), "owner", "reject"))
+        sent = item.card()
+        self.assertEqual(sent.state, "sent")
+        self.assertFalse(item.act(sent, "service", "confirmed"))
+        self.assertTrue(item.act(sent, "service", "lost"))
+        current = self.attach().card()
+        self.assertEqual(current.state, "unknown")
+        self.assertEqual(current.controls, ("inspect",))
+        self.assertFalse(item.act(sent, "service", "refusal_confirmed"))
+        other = replace(current, request=replace(REQUEST, attempt="another"))
+        self.assertFalse(item.act(other, "service", "refusal_confirmed"))
+        for actor in ("owner", "curator"):
+            self.assertFalse(item.act(current, actor, "refusal_confirmed"))
+            self.assertFalse(item.act(current, actor, "once"))
+        self.assertFalse(item.act(current, "service", "confirmed"))
+        self.assertTrue(item.act(current, "service", "refusal_confirmed"))
+        self.assertEqual(item.answer, ("owner", "reject"))
+        final = self.attach().card()
+        self.assertEqual(final.state, "refused")
+        self.assertEqual(final.controls, ())
+        self.assertFalse(final.attention)
+        self.assertFalse(item.revoke(REQUEST))
+        self.assertFalse(item.act(final, "service", "confirmed"))
+
+    def test_refusal_cancellation_and_success_are_distinct(self):
+        cases = [
+            ("permission", "owner", "reject", "refusal_confirmed", "refused"),
+            ("permission", "curator", "reject", "refusal_confirmed", "refused"),
+            ("permission", "owner", "once", "confirmed", "verified"),
+            ("form", "owner", "cancel", "cancellation_confirmed", "cancelled"),
+            ("form", "owner", "first", "confirmed", "verified"),
+        ]
+        for i, (kind, actor, answer, expected, result) in enumerate(cases):
+            key = replace(REQUEST, session=str(i), kind=kind)
+            item = self.attach(key, delegated=actor == "curator")
+            if actor == "curator":
+                self.assertTrue(item.act(item.card(), "service", "accept"))
+            self.assertTrue(item.act(item.card(), actor, answer))
+            for action in {"confirmed", "refusal_confirmed", "cancellation_confirmed"} - {expected}:
+                self.assertFalse(item.act(item.card(), "service", action))
+            self.assertEqual(item.card().state, "sent")
+            self.assertTrue(item.act(item.card(), "service", expected))
+            self.assertEqual(item.card().state, result)
+            self.assertEqual(item.answer, (actor, answer))
+
     def test_lost_before_send_and_stop(self):
         item = self.active()
         old = item.card()
@@ -241,3 +293,44 @@ class ClientTest(unittest.TestCase):
         self.assertFalse(item.act(replace(current, revision=2.0), "curator", "once"))
         self.assertEqual(item.card(), current)
         self.assertIsNone(item.answer)
+
+
+class TerminalTest(unittest.TestCase):
+    def test_native_markers_must_share_a_single_screen(self):
+        rows = (PROMPT, "Permission required", "Read sample.txt", "Allow once", "Reject", "Always allow")
+        frame = indicators("\n".join(rows))
+        self.assertTrue(matches(frame, True))
+        self.assertFalse(matches(frame, False))
+        for dropped in rows:
+            frame = indicators("\n".join(x for x in rows if x != dropped))
+            self.assertFalse(matches(frame, True))
+        self.assertFalse(matches(indicators("\n".join(rows * 2)), True))
+
+    def test_no_buttons_requires_the_same_user_message(self):
+        self.assertFalse(matches(indicators(""), False))
+        self.assertTrue(matches(indicators(PROMPT + "\nRejected by user\nsample.txt"), False))
+        self.assertFalse(matches(indicators(PROMPT + "\nAllow once"), False))
+        self.assertFalse(matches(indicators(PROMPT + "\nAlways allow"), False))
+
+    def test_partial_terminal_start_cleanup_preserves_original_failure(self):
+        with tempfile.TemporaryDirectory() as root:
+            socket = Path(root) / "ui.sock"
+
+            def fail(command, **options):
+                self.assertEqual(command[:3], ["tmux", "-S", str(socket)])
+                if "new-session" in command:
+                    socket.touch(exist_ok=False)
+                    raise subprocess.TimeoutExpired(command, 5)
+                self.assertIn("kill-server", command)
+                raise subprocess.CalledProcessError(1, command)
+
+            with patch("curator_ui.terminal_fixture.subprocess.run", side_effect=fail) as runner:
+                with self.assertRaises(subprocess.TimeoutExpired) as failure:
+                    with pane("fixture", Path(root) / "project", {}, "local", "session"):
+                        self.fail("unexpected attach")
+                self.assertEqual(runner.call_count, 2)
+                self.assertIn("Private tmux cleanup failed", failure.exception.__notes__)
+                with self.assertRaisesRegex(RuntimeError, "fresh terminal socket"):
+                    with pane("fixture", Path(root) / "project", {}, "local", "session"):
+                        self.fail("reused socket")
+                self.assertEqual(runner.call_count, 2)

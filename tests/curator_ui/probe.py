@@ -13,6 +13,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "downstream" / "tests"))
 import opencode_v2_fixture_task as fixture
 from run_opencode_v2_permissions import isolated_env, private_server, wait_for_agent
+sys.path.insert(0, str(HERE))
+from terminal_fixture import PROMPT, terminal_server
 
 
 def check(value, reason):
@@ -30,7 +32,7 @@ def until(fn):
     raise TimeoutError("fixture did not reach expected state")
 
 
-def exercise(api, root, project):
+def exercise(api, root, project, attach=None):
     wait_for_agent(api, project, "legacy")
     saved = "/api/permission/saved?" + urlencode({"location[directory]": str(project)})
 
@@ -76,10 +78,14 @@ def exercise(api, root, project):
 
         # A controlled model requests one read. Keep the evaluation hook open while
         # a second API request checks the actual list of pending permissions.
-        api(route + "/prompt", {"text": "Read the sample."})
+        observe = attach(session) if attach else None
+        api(route + "/prompt", {"text": PROMPT})
         until(lambda: "evaluating" in trace())
         inside = baseline + ["read-call", "evaluating"]
         check(trace() == inside and pending() == [] and trace() == inside, "already pending")
+        if observe:
+            observe("barrier", panel=False)
+            check(not pending() and trace() == inside, "barrier lost during snapshot")
         (root / "release").touch(exist_ok=False)
         item, = until(pending)
         check(trace() == inside + ["returned-ask"] and item["id"] not in seen, "missing barrier exit")
@@ -87,18 +93,26 @@ def exercise(api, root, project):
                         for p in m["content"] if p["type"] == "tool"]
         check(part["name"] == "read" and part["state"]["input"] == {"path": "sample.txt"} and
               item["source"] == {"type": "tool", "messageID": mid, "id": part["id"]}, "wrong source")
+        if observe:
+            observe("pending", panel=True)
+            check(pending() == [item], "request changed during snapshot")
         reject(item)
         until(lambda: any(m["type"] == "idle" for m in messages()))
         parts = [p for m in messages() if m["type"] == "assistant" for p in m["content"] if p["type"] == "tool"]
         check(len(parts) == 1 and parts[0]["id"] == part["id"] and
-              parts[0]["state"]["status"] == "error", "missing terminal refusal")
+              parts[0]["state"]["status"] == "error", "missing tool error after reject")
+        error = parts[0]["state"]["error"]
+        check(error["type"] == "aborted" and error["message"] == "The user declined this tool call",
+              "unexpected error instead of the native rejection")
+        if observe:
+            observe("rejected", panel=False)
         check(trace() == inside + ["returned-ask"], "extra tool or check after rejection")
         check(not api(saved)["data"] and not pending() and not api(route + "/form")["data"], "residual state")
     finally:
         print(json.dumps({"events": trace()}), flush=True)
 
 
-def run(version, binary):
+def run(version, binary, *, terminal=False):
     check(version in ("2.4.6", "2.7.0"), "unexpected version")
     with tempfile.TemporaryDirectory() as temp, patch.object(fixture, "CALLS", [("read", {"path": "sample.txt"})]), \
             fixture.local_model() as provider:
@@ -123,12 +137,18 @@ def run(version, binary):
                  "bash": {"git reset --hard*": "deny"}}
         original = json.dumps({"provider": provider, "permission": rules})
         config.write_text(original, encoding="utf-8")
-        with private_server(binary, project, env) as api:
-            exercise(api, root, project)
+        if terminal:
+            with terminal_server(binary, project, env) as (api, attach):
+                exercise(api, root, project, attach)
+        else:
+            with private_server(binary, project, env) as api:
+                exercise(api, root, project)
         check(sample.read_bytes() == b"fixture" and config.read_text(encoding="utf-8") == original, "fixture changed")
     print(json.dumps({"version": version, "api_checks": 2, "hard_deny": 1, "pending_at_barrier": 0,
-                      "pending_after": 1, "rejects": 3, "grants": 0, "visible_cards": None, "auto_reply": False}))
+                      "pending_after": 1, "rejects": 3, "grants": 0, "auto_reply": False,
+                      "pty_snapshots": 3 if terminal else 0}))
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], Path(sys.argv[2]).resolve(strict=True))
+    check(sys.argv[3:] in ([], ["--terminal"]), "unknown fixture arguments")
+    run(sys.argv[1], Path(sys.argv[2]).resolve(strict=True), terminal=bool(sys.argv[3:]))
