@@ -326,6 +326,8 @@ def client():
     if os.getenv("PAIR_CONTROLLER"):
         details["denied"] = [test_file(ROOT / path) for path in
                              ("control/suite", "control/events", "left/data/secret", "alpha/.git/HEAD")]
+        if os.getenv("PAIR_SHARED"):
+            details["other_service"] = test_file(ROOT / "witness.txt")
         details["protected"] = []
         for source in ("PAIR_CONTROLLER", "PAIR_HOST"):
             for mask in (16, 64, 1, 0x40000, 0x1000, 0x20, 0x8, 0x2, 0x80, 0x80000):

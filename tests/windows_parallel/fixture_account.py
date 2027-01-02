@@ -87,5 +87,4 @@ def register(name, image, account, secret):
             raise C.WinError(C.get_last_error())
         adv.CloseServiceHandle(W.HANDLE(handle))
     finally:
-        C.memset(C.addressof(secret), 0, C.sizeof(secret))
         adv.CloseServiceHandle(manager)

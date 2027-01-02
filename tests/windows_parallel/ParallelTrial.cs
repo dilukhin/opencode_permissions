@@ -86,6 +86,18 @@ sealed class ParallelTrial : ServiceBase
     }
 #endif
 
+#if WITNESS
+    static void CheckDenial(string file)
+    {
+        try
+        {
+            using (var stream = File.OpenRead(Path.Combine(Root, file))) {}
+        }
+        catch (UnauthorizedAccessException) { return; }
+        throw new InvalidOperationException();
+    }
+#endif
+
     Process probe;
     protected override void OnStart(string[] args)
     {
@@ -99,6 +111,20 @@ sealed class ParallelTrial : ServiceBase
 #endif
             throw new InvalidOperationException();
         LowerIntegrity();
+#if SHARED
+        var proof = WindowsIdentity.GetCurrent().User.Value + "|" + sid.Value;
+#endif
+#if WITNESS
+        if (File.ReadAllText(Path.Combine(Root, "witness.txt")) != "sample")
+            throw new InvalidOperationException();
+        CheckDenial(@"solo\common.txt");
+        CheckDenial(@"one\data\secret");
+        CheckDenial(@"control\events");
+        File.WriteAllText(Path.Combine(Root, "witness.proof"), proof);
+#else
+#if SHARED
+        File.WriteAllText(Path.Combine(Root, "control", "service.proof"), proof);
+#endif
 #if DEDICATED || SHARED
         var controller = Process.GetCurrentProcess().Id.ToString();
         IsolateController();
@@ -119,6 +145,7 @@ sealed class ParallelTrial : ServiceBase
         start.EnvironmentVariables["PAIR_CONTROLLER"] = controller;
 #endif
         probe = Process.Start(start);
+#endif
     }
 
     protected override void OnStop()
